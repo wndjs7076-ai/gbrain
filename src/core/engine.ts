@@ -21,6 +21,9 @@ import type {
   AdjacencyRow,
   EnrichCandidatesOpts, EnrichCandidate,
 } from './types.ts';
+import type { PolicyAwareHealth } from './types.ts';
+import type { CompiledHealthPolicy, HealthPolicyScope } from './schema-pack/health-policy.ts';
+export type PolicyAwareHealthQuery = { scope?: HealthPolicyScope; policy: CompiledHealthPolicy };
 
 /**
  * v0.27.1: file row for binary-asset metadata. Mirrors the `files` table
@@ -1860,6 +1863,7 @@ export interface BrainEngine {
   // Stats + health
   getStats(): Promise<BrainStats>;
   getHealth(): Promise<BrainHealth>;
+  getPolicyAwareHealth(query: PolicyAwareHealthQuery): Promise<PolicyAwareHealth>;
 
   // Ingest log
   logIngest(entry: IngestLogInput): Promise<void>;

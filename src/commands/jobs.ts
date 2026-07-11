@@ -1871,8 +1871,18 @@ export async function registerBuiltinHandlers(
   });
 
   worker.register('orphans', async (_job) => {
-    const result = await engine.findOrphanPages();
-    return { count: result.length, orphans: result };
+    const result = await (engine.findOrphanPages as any)();
+    if (Array.isArray(result)) {
+      return { count: result.length, orphans: result, selected_count: result.length, selected_pages: result, role_counts: {} };
+    }
+    const legacy = result as any;
+    return {
+      count: legacy.count ?? legacy.total_orphans ?? legacy.orphans?.length ?? 0,
+      orphans: legacy.orphans ?? [],
+      selected_count: legacy.selected_count ?? legacy.selected_pages?.length ?? 0,
+      selected_pages: legacy.selected_pages ?? [],
+      role_counts: legacy.role_counts ?? {},
+    };
   });
 
   worker.register('integrity', async (job) => {

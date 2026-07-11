@@ -1400,6 +1400,27 @@ export interface BrainStats {
   pages_by_type: Record<string, number>;
 }
 
+export type PolicyAwareHealth = {
+  knowledge_metric_version: 1;
+  policy_metadata: import('./schema-pack/health-policy.ts').CompiledHealthPolicy['metadata'];
+  live_role_counts: { knowledge_pages: number; source_pages: number; excluded_pages: number };
+  knowledge_link_expected_pages: number;
+  knowledge_timeline_expected_pages: number;
+  knowledge_no_inbound_pages: number;
+  knowledge_island_pages: number;
+  source_no_inbound_pages: number;
+  source_island_pages: number;
+  excluded_no_inbound_pages: number;
+  excluded_island_pages: number;
+  knowledge_link_density: number;
+  knowledge_timeline_coverage: number;
+  knowledge_brain_score: number;
+  knowledge_embed_coverage_score: number;
+  knowledge_link_density_score: number;
+  knowledge_timeline_coverage_score: number;
+  knowledge_no_islands_score: number;
+  knowledge_no_dead_links_score: number;
+};
 export interface BrainHealth {
   page_count: number;
   embed_coverage: number;

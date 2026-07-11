@@ -1356,27 +1356,29 @@ const SOFT_DELETE_TTL_HOURS_FOR_PURGE = 72;
 async function runPhaseOrphans(engine: BrainEngine): Promise<PhaseResult> {
   try {
     const { findOrphans } = await import('../commands/orphans.ts');
-    const result = await findOrphans(engine);
-    const count = result.total_orphans;
-    // Orphans are a code-smell signal, not a fatal condition. The
-    // original `count > 20` cutoff was tuned for small dev brains; on
-    // any corpus past a few hundred pages it fires 'warn' every cycle
-    // in steady state. Combined with the autopilot circuit-breaker
-    // historically tripping on cycle.status='partial', that produced
-    // respawn storms under KeepAlive=true. Switch to a ratio: warn
-    // only when more than half the corpus is orphaned (the real "your
-    // graph fell apart" signal). total_pages=0 is a defensive 'ok'.
+    const result = await (findOrphans as any)(engine, { view: 'knowledge' });
+    const selectedPages = Array.isArray((result as any).selected_pages)
+      ? (result as any).selected_pages
+      : (Array.isArray((result as any).orphans) ? (result as any).orphans : []);
+    const count = Number.isFinite((result as any).selected_count)
+      ? (result as any).selected_count
+      : selectedPages.length > 0 ? selectedPages.length : Number((result as any).total_orphans ?? 0);
+    const totalPages = Number((result as any).total_pages ?? 0);
+    // Only knowledge-selected pages drive cycle warnings/proposals. Legacy shapes
+    // fall back to their orphan list/count; source evidence is never actionable.
     const status: PhaseStatus =
-      result.total_pages > 0 && count / result.total_pages > 0.5 ? 'warn' : 'ok';
+      totalPages > 0 && count / totalPages > 0.5 ? 'warn' : 'ok';
     return {
       phase: 'orphans',
       status,
       duration_ms: 0,
-      summary: `${count} orphan page(s) out of ${result.total_pages} total`,
+      summary: `${count} orphan page(s) out of ${totalPages} total`,
       details: {
         total_orphans: count,
-        total_pages: result.total_pages,
-        excluded: result.excluded,
+        selected_count: count,
+        selected_pages: selectedPages,
+        total_pages: totalPages,
+        excluded: (result as any).excluded,
       },
     };
   } catch (e) {

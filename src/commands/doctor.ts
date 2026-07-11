@@ -568,11 +568,28 @@ export async function doctorReportRemote(engine: BrainEngine): Promise<DoctorRep
   // 3. Brain score
   try {
     const health = await engine.getHealth();
-    const score = health.brain_score ?? 0;
+    const extended = health as typeof health & {
+      knowledge_brain_score?: number;
+      knowledge_embed_coverage_score?: number;
+      knowledge_link_density_score?: number;
+      knowledge_timeline_coverage_score?: number;
+      knowledge_no_islands_score?: number;
+      knowledge_no_dead_links_score?: number;
+    };
+    const score = extended.knowledge_brain_score ?? health.brain_score ?? 0;
+    const label = extended.knowledge_brain_score !== undefined ? 'Knowledge brain score' : 'Legacy brain score';
     checks.push({
       name: 'brain_score',
       status: score >= 70 ? 'ok' : score >= 50 ? 'warn' : 'fail',
-      message: `Brain score ${score}/100`,
+      message: `${label} ${score}/100`,
+      details: extended.knowledge_brain_score !== undefined ? {
+        knowledge_brain_score: score,
+        knowledge_embed_coverage_score: extended.knowledge_embed_coverage_score,
+        knowledge_link_density_score: extended.knowledge_link_density_score,
+        knowledge_timeline_coverage_score: extended.knowledge_timeline_coverage_score,
+        knowledge_no_islands_score: extended.knowledge_no_islands_score,
+        knowledge_no_dead_links_score: extended.knowledge_no_dead_links_score,
+      } : { legacy: true, brain_score: health.brain_score },
     });
   } catch (e) {
     checks.push({
@@ -5832,21 +5849,31 @@ export async function buildChecks(
     // components contributed the deficit so users know what to fix.
     // Uses distinct *_score field names (not overloading link_coverage /
     // timeline_coverage, which are entity-scoped).
-    if (health.brain_score < 100) {
+    const extended = health as typeof health & {
+      knowledge_brain_score?: number;
+      knowledge_embed_coverage_score?: number;
+      knowledge_link_density_score?: number;
+      knowledge_timeline_coverage_score?: number;
+      knowledge_no_islands_score?: number;
+      knowledge_no_dead_links_score?: number;
+    };
+    const knowledge = typeof extended.knowledge_brain_score === 'number';
+    const score = knowledge ? extended.knowledge_brain_score! : health.brain_score;
+    if (score < 100) {
       const parts = [
-        `embed ${health.embed_coverage_score}/35`,
-        `links ${health.link_density_score}/25`,
-        `timeline ${health.timeline_coverage_score}/15`,
-        `orphans ${health.no_orphans_score}/15`,
-        `dead-links ${health.no_dead_links_score}/10`,
+        `embed ${knowledge ? extended.knowledge_embed_coverage_score : health.embed_coverage_score}/35`,
+        `links ${knowledge ? extended.knowledge_link_density_score : health.link_density_score}/25`,
+        `timeline ${knowledge ? extended.knowledge_timeline_coverage_score : health.timeline_coverage_score}/15`,
+        `${knowledge ? 'islands' : 'orphans'} ${knowledge ? extended.knowledge_no_islands_score : health.no_orphans_score}/15`,
+        `dead-links ${knowledge ? extended.knowledge_no_dead_links_score : health.no_dead_links_score}/10`,
       ];
       checks.push({
         name: 'brain_score',
-        status: health.brain_score >= 70 ? 'ok' : 'warn',
-        message: `Brain score ${health.brain_score}/100 (${parts.join(', ')})`,
+        status: score >= 70 ? 'ok' : 'warn',
+        message: `${knowledge ? 'Knowledge' : 'Legacy'} brain score ${score}/100 (${parts.join(', ')})`,
       });
     } else {
-      checks.push({ name: 'brain_score', status: 'ok', message: `Brain score 100/100` });
+      checks.push({ name: 'brain_score', status: 'ok', message: `${knowledge ? 'Knowledge' : 'Legacy'} brain score 100/100` });
     }
   } catch {
     checks.push({ name: 'graph_coverage', status: 'warn', message: 'Could not check graph coverage' });
@@ -5888,8 +5915,14 @@ export async function buildChecks(
       // about one source — answer it even below 100 entities, with a
       // low-scale caveat, instead of swallowing a real per-source failure
       // (e.g. 80 fully-orphaned entity pages) behind a vacuous "ok".
-      const data = await getOrphansData(engine, { includePseudo: false, sourceId: srcId });
-      const ratio = data.total_linkable > 0 ? data.total_orphans / data.total_linkable : 0;
+      const data = await getOrphansData(engine, { includePseudo: false, sourceId: srcId, view: 'knowledge' });
+      const knowledgeData = data as typeof data & {
+        selected_count?: number;
+        knowledge_link_expected_pages?: number;
+      };
+      const denominator = knowledgeData.knowledge_link_expected_pages ?? data.total_linkable;
+      const selected = knowledgeData.selected_count ?? data.total_orphans;
+      const ratio = denominator > 0 ? selected / denominator : 0;
       const pct = (ratio * 100).toFixed(0);
       const caveat =
         entityCount < 100

@@ -14,6 +14,7 @@ import crypto from 'crypto';
 import type { BrainEngine } from '../engine.ts';
 import {
   computeRecommendations,
+  automationHealthScore,
 } from '../brain-score-recommendations.ts';
 import type { RemediationStep } from '../remediation-step.ts';
 import { loadRecommendationContext } from './context.ts';
@@ -90,13 +91,13 @@ export async function runRemediation(
   let recs: RemediationStep[] = computeRecommendations(initialHealth, ctx)
     .filter((r) => r.status === 'remediable');
   if (recs.length === 0) {
-    hooks.onNothingToDo?.(initialHealth.brain_score, targetScore);
+    hooks.onNothingToDo?.(automationHealthScore(initialHealth), targetScore);
     return {
       doctor_run_id: crypto.randomUUID(),
-      brain_score_initial: initialHealth.brain_score,
-      brain_score_final: initialHealth.brain_score,
+      brain_score_initial: automationHealthScore(initialHealth),
+      brain_score_final: automationHealthScore(initialHealth),
       brain_score_target: targetScore,
-      target_reached: initialHealth.brain_score >= targetScore,
+      target_reached: automationHealthScore(initialHealth) >= targetScore,
       submitted: [],
       aborted_count: 0,
     };
@@ -125,8 +126,8 @@ export async function runRemediation(
       // Surface as a synthetic result so the CLI shell can exit 2.
       return {
         doctor_run_id: crypto.randomUUID(),
-        brain_score_initial: initialHealth.brain_score,
-        brain_score_final: initialHealth.brain_score,
+        brain_score_initial: automationHealthScore(initialHealth),
+        brain_score_final: automationHealthScore(initialHealth),
         brain_score_target: targetScore,
         target_reached: false,
         submitted: [],
@@ -150,8 +151,8 @@ export async function runRemediation(
     hooks.onBudgetRefused?.(estTotalUsd, maxUsd);
     return {
       doctor_run_id: crypto.randomUUID(),
-      brain_score_initial: initialHealth.brain_score,
-      brain_score_final: initialHealth.brain_score,
+      brain_score_initial: automationHealthScore(initialHealth),
+      brain_score_final: automationHealthScore(initialHealth),
       brain_score_target: targetScore,
       target_reached: false,
       submitted: [],
@@ -165,8 +166,8 @@ export async function runRemediation(
     // shape stays consistent.
     return {
       doctor_run_id: crypto.randomUUID(),
-      brain_score_initial: initialHealth.brain_score,
-      brain_score_final: initialHealth.brain_score,
+      brain_score_initial: automationHealthScore(initialHealth),
+      brain_score_final: automationHealthScore(initialHealth),
       brain_score_target: targetScore,
       target_reached: false,
       submitted: recs.map((r, i) => ({
@@ -331,10 +332,10 @@ export async function runRemediation(
   const finalHealth = await engine.getHealth();
   return {
     doctor_run_id: doctorRunId,
-    brain_score_initial: initialHealth.brain_score,
-    brain_score_final: finalHealth.brain_score,
+    brain_score_initial: automationHealthScore(initialHealth),
+    brain_score_final: automationHealthScore(finalHealth),
     brain_score_target: targetScore,
-    target_reached: finalHealth.brain_score >= targetScore,
+    target_reached: automationHealthScore(finalHealth) >= targetScore,
     submitted,
     aborted_count: abortedIds.size,
     budget_exhausted: budgetAbort,

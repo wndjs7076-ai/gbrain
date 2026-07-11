@@ -7,26 +7,23 @@ paths, and which link verbs connect what to what. The schema pack is the
 querying, or routing experts. It is the single source of truth for
 "what's in your brain."
 
-The v0.39.0.0 wave shipped a full schema-pack cathedral. This doc is the
-user-facing reference; for implementation details see
-`docs/designs/V038_SCHEMA_PACKS.md` (CEO plan) and the engine layer in
-`src/core/schema-pack/`.
+This doc is the user-facing reference for schema packs. For implementation
+details, see the engine layer in `src/core/schema-pack/`.
 
 ## What ships in the box
 
-Two bundled packs:
+The bundled packs are:
 
-- **`gbrain-base`** (default) — reproduces pre-v0.38 hardcoded behavior
-  byte-for-byte. Existing brains see zero behavior change after upgrade.
-  Covers: person, company, deal, meeting, project, place, concept, writing,
-  analysis, guide, hardware, architecture, etc. (the original
-  `ALL_PAGE_TYPES` list).
+- **`gbrain-base`** (default) — the universal starter pack. It covers person,
+  company, deal, meeting, project, place, concept, writing, analysis, guide,
+  hardware, architecture, source, and other standard page types.
 
-- **`gbrain-recommended`** — extends `gbrain-base` with the 13 additional
-  directories described in `docs/GBRAIN_RECOMMENDED_SCHEMA.md`: deal,
-  meeting, concept, project, source, daily, personal, civic, original,
-  place, trip, conversation, writing. If you like the documented
-  operational-brain pattern, activate this with:
+- **`gbrain-base-v2`** — a standalone canonical taxonomy with normalized types
+  and explicit aliases.
+
+- **`gbrain-recommended`** — extends `gbrain-base` with operational-brain
+  directories for daily notes, personal notes, civic material, originals,
+  places, and trips. Activate it with:
 
   ```bash
   gbrain schema use gbrain-recommended
@@ -37,7 +34,7 @@ that you author with `gbrain schema init` or `gbrain schema fork`.
 
 ## CLI surface
 
-Five inspection verbs (shipped in v0.38):
+Five inspection verbs:
 
 ```bash
 gbrain schema active     # show resolved pack + which tier set it
@@ -47,7 +44,7 @@ gbrain schema validate   # validate a manifest's shape
 gbrain schema use <pack> # activate a pack (writes ~/.gbrain/config.json)
 ```
 
-Eight authoring + discovery verbs (shipped in v0.39):
+Authoring and discovery verbs:
 
 ```bash
 gbrain schema detect              # propose types matching brain shape
@@ -65,9 +62,8 @@ gbrain schema downgrade --to <p>  # restore previous pack (recovery)
 gbrain schema usage --since 30d   # per-verb invocation counts (D14 telemetry)
 ```
 
-The verbs marked `experimental` are demand-gated per D14: their usage is
-tracked via T15's schema-events audit, and v0.40+ retro decides whether
-to deprecate any that stay <5% usage.
+Experimental authoring and discovery verbs are demand-gated; usage is tracked
+via schema-events audit data, and maintainers may deprecate unused verbs.
 
 ## Resolution chain (7 tiers)
 
@@ -78,7 +74,7 @@ this chain top-down. First match wins.
 |------|--------|-------|
 | 1 | Per-call `schema_pack` opt | CLI only (`ctx.remote === false`); MCP rejected. |
 | 2 | `GBRAIN_SCHEMA_PACK` env | Process-scope override. |
-| 3 | Per-source DB config key `schema_pack:source:<id>` | New in v0.38. |
+| 3 | Per-source DB config key `schema_pack:source:<id>` |
 | 4 | Brain-wide DB config key `schema_pack` | |
 | 5 | `gbrain.yml schema:` section | Repo-checked. |
 | 6 | `~/.gbrain/config.json` `schema_pack` field | What `gbrain schema use` writes. |
@@ -90,16 +86,48 @@ Every read + write path consults the active pack at runtime:
 
 - **`parseMarkdown`** infers page `type` from path prefixes declared in
   the active pack (`page_types[].path_prefixes`). Without an active pack
-  threaded, falls back to the legacy hardcoded `inferType()` so the
-  byte-for-byte parity gate stays green.
+  threaded, type inference uses the built-in default mapping.
 - **`whoknows` / `find_experts`** scopes candidates to `expert_routing:
   true` types in the active pack.
 - **`extract_facts`** runs only on `extractable: true` types.
 - **`enrichment-service`** routes person/company enrichment based on the
   pack's primitive declarations.
 - **Search hybrid cache** (`knobsHash`) folds in pack name + version
-  (v0.39 T21). A cache row written under pack A is unreachable when pack
+  (pack identity is included). A cache row written under pack A is unreachable
   B is active. Cross-pack contamination is structurally impossible.
+## Health policy
+
+Health checks use a strict policy for each effective page type. A policy
+declares the page role and whether links or timeline entries are expected:
+
+```yaml
+health_policy:
+  role: source
+  link_expected: false
+  timeline_expected: false
+```
+
+The bundled `source` page type declares this policy explicitly. Source evidence
+remains searchable; the policy only describes which completeness signals are
+appropriate. Source-island metrics are informational and do not make source
+pages unhealthy merely because they lack links or timeline entries.
+
+A page type without an explicit policy uses the knowledge default
+`{role: knowledge, link_expected: true, timeline_expected: false}`. If a pack
+cannot be loaded or is invalid, health compilation uses the same type-name
+fallback: `source` (and the compatibility name `source-material`) resolves to
+the source policy, while every other type resolves to the knowledge policy.
+Fallback is explicit in the compiled policy metadata.
+
+Inheritance and borrowing are resolved before health policies are compiled.
+The effective declaration is keyed by `(source_id, type)`: a child declaration
+overrides the inherited or borrowed declaration, so the child always wins.
+`source_id` scopes the binding; it does not define the role. Brain selection,
+registered `source_id` scope, and page role/type are independent dimensions.
+
+Custom packs should declare `health_policy` on every type whose health
+expectations differ from the knowledge default.
+
 
 ## The magical moment (T2-T4 + T10)
 
@@ -211,20 +239,10 @@ Publication to the public registries (`garrytan/gbrain-schema-registry`,
 `garrytan/gbrain-skillpack-registry`) follows the same publish-as-PR
 workflow as v0.37 skillpack publishing.
 
-## What's deferred to v0.40+
+## Current limitations
 
-- **Per-source pack federation across mounts.** A query crossing multiple
-  sources currently rejects with `permission_denied` when those sources
-  have divergent active packs (T19 + codex finding #2). The v0.40+ work
-  computes a true per-source closure via the existing
-  `buildSourceClosureCte` engine surface.
-- **`extends` chain semver compatibility checks** between pack versions.
-- **`skillpack ↔ schemapack` cross-reference declarations** — a skillpack
-  can declare "I work best with these primitives present in your pack."
-- **Live schema migration helpers** — when you add a type, auto-suggest
-  backfill of existing pages.
-- **Authoring vs derivation thesis reframe (D14).** v0.39.0.0 ships the
-  full 11-verb cathedral with 6 verbs marked experimental-tier. v0.40+
-  retro reads T23 usage telemetry to decide which to deprecate.
-
-See `TODOS.md` v0.40+ section for the full deferred list.
+- Per-source pack federation remains subject to the active-pack resolution
+  rules above; a query must use a compatible effective pack for each source.
+- `extends` chains do not provide automatic semver compatibility checks.
+- Adding a type does not automatically migrate existing pages; authors decide
+  how existing pages should be reclassified.

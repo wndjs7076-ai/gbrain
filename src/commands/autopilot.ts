@@ -802,7 +802,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
 
         // Cheap path: engine.getHealth() is a single SQL count query.
         const health = await engine.getHealth();
-        const score = health.brain_score;
+        const score = (health as any).knowledge_brain_score ?? health.brain_score;
         // v0.40.x: recipe-aware embedding-provider check shared with doctor.ts.
         // Resolve the configured model (gateway → DB fallback), then pre-await
         // the handful of hosted-key config values so the resolveKey closure
@@ -989,7 +989,8 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
     let interval = baseInterval;
     try {
       const health = await engine.getHealth();
-      const score = (health as any).brain_score ?? 50;
+      const knowledgeScore = (health as any).knowledge_brain_score;
+      const score = knowledgeScore ?? (health as any).brain_score ?? 50;
       interval = score >= 90 ? baseInterval * 2
                : score < 70 ? Math.max(Math.floor(baseInterval / 2), 60)
                : baseInterval;
@@ -997,7 +998,14 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
       const elapsed = ((Date.now() - cycleStart) / 1000).toFixed(0);
       const line = `[cycle] score=${score} elapsed=${elapsed}s next=${interval}s`;
       if (jsonMode) {
-        process.stderr.write(JSON.stringify({ event: 'cycle', brain_score: score, elapsed_s: Number(elapsed), next_s: interval }) + '\n');
+        const payload: Record<string, unknown> = {
+          event: 'cycle', brain_score: score, elapsed_s: Number(elapsed), next_s: interval,
+        };
+        if (knowledgeScore !== undefined && knowledgeScore !== (health as any).brain_score) {
+          payload.knowledge_brain_score = knowledgeScore;
+          payload.legacy_brain_score = (health as any).brain_score;
+        }
+        process.stderr.write(JSON.stringify(payload) + '\n');
       } else {
         console.log(line);
       }

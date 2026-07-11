@@ -8,9 +8,10 @@ import {
   computeRecommendations,
   classifyChecks,
   maxReachableScore,
+  automationHealthScore,
 } from '../brain-score-recommendations.ts';
-import { loadRecommendationContext } from './context.ts';
 import type { RemediationPlan, RemediationPlanOpts } from './types.ts';
+import { loadRecommendationContext } from './context.ts';
 
 /**
  * Synthetic check list for classification. computeRecommendations operates
@@ -64,7 +65,7 @@ export async function computeRemediationPlan(
 
   return {
     schema_version: 2,
-    brain_score_current: health.brain_score,
+    brain_score_current: automationHealthScore(health),
     brain_score_target: targetScore,
     max_reachable_score: ceiling,
     target_unreachable: targetScore > ceiling,

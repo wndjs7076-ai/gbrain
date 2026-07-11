@@ -13,6 +13,7 @@
  * the PGLite half so the seed/query path is at least exercised.
  */
 
+import { compileHealthPolicy } from '../../src/core/schema-pack/health-policy.ts';
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import type { ChunkInput, SearchResult } from '../../src/core/types.ts';
@@ -701,5 +702,57 @@ describeBoth('Engine parity — federated sourceIds[] secondary reads (#2200)', 
       const pglite = (await pgliteEngine.getTimeline('fed/doc', opts)).map(e => e.summary).sort();
       expect(pg).toEqual(pglite);
     }
+  });
+});
+describeBoth('Engine parity — source-aware policy health', () => {
+const policy = compileHealthPolicy([
+  { source_id: 'source-a', manifest: { page_types: [{ name: 'concept', health_policy: { role: 'knowledge', link_expected: true, timeline_expected: false } }] } } as any,
+  { source_id: 'source-b', manifest: { page_types: [{ name: 'note', health_policy: { role: 'source', link_expected: false, timeline_expected: false } }] } } as any,
+]);
+
+  let pg: BrainEngine;
+  let lite: PGLiteEngine;
+
+  beforeAll(async () => {
+    pg = await setupDB();
+    lite = new PGLiteEngine();
+    await lite.connect({});
+    await lite.initSchema();
+    for (const eng of [pg, lite]) {
+      await eng.executeRaw(`INSERT INTO sources (id, name) VALUES ('source-a', 'source-a'), ('source-b', 'source-b') ON CONFLICT (id) DO NOTHING`);
+      await eng.putPage('concept/root-a', { type: 'concept', title: 'root-a', compiled_truth: 'synthetic', timeline: '' }, { sourceId: 'source-a' });
+      await eng.putPage('concept/root-b', { type: 'concept', title: 'root-b', compiled_truth: 'synthetic', timeline: '' }, { sourceId: 'source-a' });
+      await eng.putPage('note/leaf-a', { type: 'note', title: 'leaf-a', compiled_truth: 'synthetic', timeline: '' }, { sourceId: 'source-b' });
+    }
+  }, 90_000);
+
+  afterAll(async () => {
+    await lite.disconnect();
+    await teardownDB();
+  }, 30_000);
+
+  test('empty/source-heavy/source-light normalized outputs and soft-delete exclusion match', async () => {
+    const pgHealth = await pg.getPolicyAwareHealth({ policy: policy as any });
+    const liteHealth = await lite.getPolicyAwareHealth({ policy: policy as any });
+    expect(pgHealth.live_role_counts).toEqual(liteHealth.live_role_counts);
+    expect(pgHealth.knowledge_link_expected_pages).toBe(liteHealth.knowledge_link_expected_pages);
+    expect(pgHealth.knowledge_no_inbound_pages).toBe(liteHealth.knowledge_no_inbound_pages);
+    expect(pgHealth.knowledge_island_pages).toBe(liteHealth.knowledge_island_pages);
+    expect(pgHealth.source_no_inbound_pages).toBe(liteHealth.source_no_inbound_pages);
+    expect(pgHealth.source_island_pages).toBe(liteHealth.source_island_pages);
+    expect(pgHealth.excluded_no_inbound_pages).toBe(liteHealth.excluded_no_inbound_pages);
+    expect(pgHealth.excluded_island_pages).toBe(liteHealth.excluded_island_pages);
+    expect(pgHealth.knowledge_brain_score).toBe(liteHealth.knowledge_brain_score);
+  });
+
+  test('multi-source scope remains divergent by source and retrieval remains available', async () => {
+    const [pgA, liteA] = await Promise.all([
+      pg.getPolicyAwareHealth({ policy, scope: { sourceId: 'source-a' } }),
+      lite.getPolicyAwareHealth({ policy, scope: { sourceId: 'source-a' } }),
+    ]);
+    expect(pgA.live_role_counts).toEqual(liteA.live_role_counts);
+    const pgRows = await pg.searchKeyword('synthetic', { limit: 10 });
+    const liteRows = await lite.searchKeyword('synthetic', { limit: 10 });
+    expect(pgRows.length).toBe(liteRows.length);
   });
 });

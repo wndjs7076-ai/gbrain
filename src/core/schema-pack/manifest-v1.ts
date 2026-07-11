@@ -77,6 +77,21 @@ const ExtractableSpecSchema = z.object({
    * in v0.41.23 with paste-ready hint. */
   verifier_path: z.string().optional(),
 }).strict();
+export const HealthPolicySchema = z.object({
+  role: z.enum(['knowledge', 'source', 'excluded']),
+  link_expected: z.boolean(),
+  timeline_expected: z.boolean(),
+}).strict().superRefine((policy, ctx) => {
+  if (policy.role === 'excluded' && (policy.link_expected || policy.timeline_expected)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'excluded health policy cannot expect links or timelines',
+    });
+  }
+});
+export type HealthPolicy = z.infer<typeof HealthPolicySchema>;
+export type HealthPolicyRole = HealthPolicy['role'];
+
 
 export type ExtractableSpec = z.infer<typeof ExtractableSpecSchema>;
 
@@ -141,6 +156,8 @@ const PageTypeSchema = z.object({
    * declare it stay valid. Consumers MUST handle undefined via `?? []`.
    */
   subtypes: z.array(SubtypeMatchSchema).optional(),
+  /** Optional strict policy for policy-aware health metrics. */
+  health_policy: HealthPolicySchema.optional(),
 }).strict();
 
 const FrontmatterLinkSchema = z.object({

@@ -178,6 +178,10 @@ page_types:
     aliases: []
     extractable: true
     expert_routing: false
+    health_policy:
+      role: source
+      link_expected: false
+      timeline_expected: false
 
   - name: media
     primitive: media

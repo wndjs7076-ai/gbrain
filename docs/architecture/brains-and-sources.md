@@ -19,33 +19,49 @@ need to understand both of them, or queries misroute silently.
 A **brain** is one database — PGLite file, self-hosted Postgres, or Supabase.
 Each brain has:
 - Its own `pages` table, `chunks` table, `embeddings`, etc.
-- Its own OAuth surface if served over HTTP MCP (v0.19+, PR 2).
+- Its own OAuth surface if served over HTTP MCP.
 - Its own separate lifecycle, backup, access control.
 
 Brains are enumerated by:
 - **host** — your default brain, configured in `~/.gbrain/config.json`.
 - **mounts** — additional brains registered in `~/.gbrain/mounts.json` via
-  `gbrain mounts add <id>` (v0.19+).
+- **mounts** — additional brains registered in `~/.gbrain/mounts.json` via
+  `gbrain mounts add <id>`.
 
 Routing: `--brain <id>`, `GBRAIN_BRAIN_ID`, `.gbrain-mount` dotfile, or
 longest-path match against registered mount paths. Falls back to `host`.
 
-### Sources (the repo axis, v0.18.0+)
+### Sources (the repo axis)
 
 A **source** is a named content repo *inside* one brain. Every `pages` row
 carries a `source_id`. Slugs are unique per source, not globally.
 
-Example: in one brain, the slug `topics/ai` can exist under `source=wiki`
-AND under `source=gstack` — they're different pages.
+Example: in one brain, the slug `topics/ai` can exist under `source=docs`
+AND under `source=research` — they are different pages.
 
 Routing: `--source <id>`, `GBRAIN_SOURCE`, `.gbrain-source` dotfile, or
 registered `local_path` match in the `sources` table.
 
+### Health policy is a separate axis
+
+Health policy is selected by the effective page type within a registered
+`source_id` scope. A `source` page is evidence: its policy is
+`{role: source, link_expected: false, timeline_expected: false}`. Source
+evidence remains searchable, and source-island metrics are informational.
+
+Brain selection chooses the database, `source_id` chooses the content scope,
+and page role/type chooses health expectations. None of these dimensions
+defines or overrides another. When packs extend or borrow declarations, the
+effective child declaration wins for the same type; a missing declaration uses
+the knowledge default `{role: knowledge, link_expected: true,
+timeline_expected: false}`. If the pack is unavailable or invalid, the
+type-name fallback treats `source` and `source-material` as source role and
+all other types as knowledge role.
 ### When does each axis move?
 
 | You want to | Adjust |
 |---|---|
-| Work in a different repo within the same brain (wiki → gstack notes) | `--source` |
+| Work in a different repo within the same brain (docs → research notes) | `--source` |
 | Query a team-published brain that isn't yours | `--brain` |
 | Isolate a topic so it never leaks into personal search | `--source` with `federated=false` |
 | Share a brain with teammates | `--brain` (mount the team brain) |
@@ -181,9 +197,10 @@ Use this topology when:
 - You need latent-space federation (agent decides when to query across
   brains), not SQL federation.
 
-Cross-brain queries are **not deterministic** in v0.19. The agent sees the
-brain list and re-queries as needed. That's the feature — it keeps debugging
-sane and access control clean.
+Cross-brain queries are agent-directed rather than SQL federation. The agent
+chooses which mounted brains to query, combines the results, and cites each
+result with `brain:source:slug`. Source scope remains local to each selected
+brain.
 
 ---
 
@@ -223,7 +240,7 @@ know the other.
 ## For users reading this
 
 - **Default path:** set up your personal brain (`gbrain init`), add a source
-  per repo you care about (`gbrain sources add gstack --path ~/gstack`).
+  per repo you care about (`gbrain sources add docs --path ~/docs`).
   You'll almost never need `--brain`.
 - **When a team publishes a brain:** `gbrain mounts add <team-id> --path
   <clone> --db-url <url>` and the `.gbrain-mount` dotfile in that checkout
@@ -236,7 +253,5 @@ know the other.
 
 ## Further reading
 
-- v0.18.0 CHANGELOG — introduced `sources` primitive.
-- v0.19.0 CHANGELOG (TBD after PR 0+1+2 ship) — introduces `mounts`.
-- `docs/mounts/publishing-a-team-brain.md` (PR 2) — how to be the brain
-  publisher, not just the subscriber.
+- `docs/mounts/publishing-a-team-brain.md` for publishing a brain and
+  subscribing to one.

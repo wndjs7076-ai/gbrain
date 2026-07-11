@@ -235,6 +235,10 @@ page_types:
       - ref
     extractable: true
     expert_routing: false
+    health_policy:
+      role: source
+      link_expected: false
+      timeline_expected: false
 
   - name: deal
     primitive: temporal

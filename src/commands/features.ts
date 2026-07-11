@@ -34,6 +34,9 @@ interface FeatureScanResult {
   version: string;
   scan_ts: string;
   brain_score: number;
+  knowledge_brain_score?: number;
+  knowledge_island_pages?: number;
+  source_island_pages?: number;
   recommendations: FeatureRecommendation[];
 }
 
@@ -177,7 +180,10 @@ async function scanFeatures(engine: BrainEngine): Promise<FeatureScanResult> {
   return {
     version: VERSION,
     scan_ts: new Date().toISOString(),
-    brain_score: (health as any).brain_score ?? 0,
+    brain_score: (health as any).knowledge_brain_score ?? (health as any).brain_score ?? 0,
+    knowledge_brain_score: (health as any).knowledge_brain_score,
+    knowledge_island_pages: (health as any).knowledge_island_pages,
+    source_island_pages: (health as any).source_island_pages,
     recommendations,
   };
 }
@@ -225,12 +231,15 @@ export async function runFeatures(engine: BrainEngine, args: string[]) {
   const scan = await scanFeatures(engine);
   const offers = loadOffers();
   const pitchable = scan.recommendations.filter(r => shouldPitch(r, offers, scan.version));
+  const scoreLabel = scan.knowledge_brain_score !== undefined ? 'Knowledge score' : 'Brain score';
+  const islandSuffix = scan.knowledge_island_pages !== undefined ? `; ${scan.knowledge_island_pages} knowledge islands` : '';
+  const sourceSuffix = scan.source_island_pages ? `; ${scan.source_island_pages} source islands (info only)` : '';
 
   if (pitchable.length === 0) {
     if (jsonMode) {
       console.log(JSON.stringify({ ...scan, recommendations: [] }, null, 2));
     } else {
-      console.log(`\nBrain score: ${scan.brain_score}/100. All features adopted. Nothing to recommend.`);
+      console.log(`\n${scoreLabel}: ${scan.brain_score}/100${islandSuffix}${sourceSuffix}. All features adopted. Nothing to recommend.`);
     }
     return;
   }
@@ -251,7 +260,7 @@ export async function runFeatures(engine: BrainEngine, args: string[]) {
   }
 
   // Human-readable output
-  console.log(`\nBrain score: ${scan.brain_score}/100\n`);
+  console.log(`\n${scoreLabel}: ${scan.brain_score}/100${islandSuffix}${sourceSuffix}\n`);
 
   const p1 = pitchable.filter(r => r.priority === 1);
   const p2 = pitchable.filter(r => r.priority === 2);
@@ -294,11 +303,15 @@ export async function runFeatures(engine: BrainEngine, args: string[]) {
 export async function featuresTeaserForDoctor(engine: BrainEngine): Promise<string | null> {
   try {
     const health = await engine.getHealth();
-    const parts: string[] = [];
+    const knowledgeScore = (health as typeof health & { knowledge_brain_score?: number }).knowledge_brain_score;
+    const parts = [
+      knowledgeScore === undefined
+        ? `legacy score ${health.brain_score}/100`
+        : `knowledge score ${knowledgeScore}/100`,
+    ];
     if (health.missing_embeddings > 0) parts.push(`${health.missing_embeddings} missing embeddings`);
     if (health.dead_links > 0) parts.push(`${health.dead_links} dead links`);
-    if (parts.length === 0) return null;
-    return `Tip: ${parts.join(', ')}. Run 'gbrain features' to fix.`;
+    return `Tip: ${parts.join(', ')}. Run 'gbrain features' for details.`;
   } catch {
     return null;
   }

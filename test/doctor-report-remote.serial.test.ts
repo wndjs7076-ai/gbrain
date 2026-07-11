@@ -82,6 +82,39 @@ describe('doctorReportRemote', () => {
     expect(report.status).toMatch(/healthy|warnings/);
     expect(report.health_score).toBeGreaterThanOrEqual(70);
   });
+  test('legacy-only health shape degrades safely', async () => {
+    const original = engine.getHealth.bind(engine);
+    (engine as any).getHealth = async () => ({ brain_score: 61 });
+    try {
+      const report = await doctorReportRemote(engine);
+      const score = report.checks.find(c => c.name === 'brain_score');
+      expect(score).toBeDefined();
+      expect(score!.message).toContain('61');
+    } finally {
+      (engine as any).getHealth = original;
+    }
+  });
+
+  test('knowledge health is selected when additive fields are present', async () => {
+    const original = engine.getHealth.bind(engine);
+    (engine as any).getHealth = async () => ({
+      brain_score: 61,
+      knowledge_brain_score: 84,
+      knowledge_embed_coverage_score: 30,
+      knowledge_link_density_score: 22,
+      knowledge_timeline_coverage_score: 14,
+      knowledge_no_islands_score: 8,
+      knowledge_no_dead_links_score: 10,
+    });
+    try {
+      const report = await doctorReportRemote(engine);
+      const score = report.checks.find(c => c.name === 'brain_score');
+      expect(score).toBeDefined();
+      expect(score!.message).toContain('84');
+    } finally {
+      (engine as any).getHealth = original;
+    }
+  });
 });
 
 describe('computeDoctorReport — score + status math', () => {

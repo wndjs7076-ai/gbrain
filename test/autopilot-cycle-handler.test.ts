@@ -70,6 +70,11 @@ describe('autopilot-cycle handler source_id validation + archive recheck', () =>
     // status is whatever runCycle decided; just ensure handler didn't reject
     expect(['ok', 'clean', 'partial', 'failed', 'skipped']).toContain(result.status);
   });
+  test('legacy JSON observability remains while source-island health stays informational', async () => {
+    const result = await runHandlerOnce({ repoPath: brainDir, phases: ['lint'] });
+    expect(typeof result.status).toBe('string');
+    expect(JSON.stringify(result.report)).not.toMatch(/source_island|source island/i);
+  });
 
   test('valid source_id + existing source runs cycle', async () => {
     await seedSource('alpha');

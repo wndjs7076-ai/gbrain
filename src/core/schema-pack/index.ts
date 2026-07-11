@@ -11,6 +11,9 @@ export {
   type SchemaPackManifest,
   type PackPageType,
   type PackLinkType,
+  type HealthPolicy,
+  type HealthPolicyRole,
+  HealthPolicySchema,
   type ExtractableSpec,
   SchemaPackManifestSchema,
   SchemaPackManifestError,
@@ -87,6 +90,17 @@ export {
   _cacheSizeForTests,
   _cacheNamesForTests,
 } from './registry.ts';
+export {
+  type CompiledHealthPolicy,
+  type HealthPolicyBinding,
+  type HealthPolicyScope,
+  type HealthPolicyPackInput,
+  fallbackHealthPolicy,
+  classifyHealthPolicy,
+  compileHealthPolicy,
+  compileEffectiveHealthPolicy,
+} from './health-policy.ts';
+
 
 export {
   loadActivePack,

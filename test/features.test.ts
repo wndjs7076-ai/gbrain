@@ -13,7 +13,27 @@ describe('features command', () => {
   });
 });
 
-// Test the embedded recipe metadata
+describe('features health wording', () => {
+  it('distinguishes knowledge health from legacy-only health', async () => {
+    const mod = await import('../src/commands/features.ts');
+    const legacy = {
+      getHealth: async () => ({ missing_embeddings: 1, dead_links: 0, brain_score: 41 }),
+    };
+    const knowledge = {
+      getHealth: async () => ({
+        missing_embeddings: 1,
+        dead_links: 0,
+        brain_score: 41,
+        knowledge_brain_score: 79,
+      }),
+    };
+    const legacyText = await mod.featuresTeaserForDoctor(legacy as never);
+    const knowledgeText = await mod.featuresTeaserForDoctor(knowledge as never);
+    expect(legacyText).toContain('legacy');
+    expect(knowledgeText).toContain('knowledge');
+  });
+});
+
 describe('recipe metadata', () => {
   it('covers all 7 recipes', async () => {
     // Import the module and check RECIPE_META via the scan behavior

@@ -126,6 +126,30 @@ import type {
 // without a sed pass. New code should reference RemediationStep directly.
 type Remediation = RemediationStep;
 
+type KnowledgeHealth = BrainHealth & {
+  knowledge_brain_score?: number;
+  knowledge_embed_coverage_score?: number;
+  knowledge_link_density_score?: number;
+  knowledge_timeline_coverage_score?: number;
+  knowledge_no_islands_score?: number;
+  knowledge_no_dead_links_score?: number;
+};
+
+/** Prefer additive knowledge health, while projecting legacy-only snapshots. */
+export function automationHealthScore(health: BrainHealth): number {
+  const h = health as KnowledgeHealth;
+  return typeof h.knowledge_brain_score === 'number' ? h.knowledge_brain_score : h.brain_score;
+}
+
+function automationComponent(
+  health: BrainHealth,
+  knowledgeKey: keyof KnowledgeHealth,
+  legacyKey: keyof BrainHealth,
+): number {
+  const h = health as KnowledgeHealth;
+  const value = h[knowledgeKey];
+  return typeof value === 'number' ? value : Number(health[legacyKey]);
+}
 export interface RecommendationContext {
   /** Source id this remediation is scoped to (multi-source brains). */
   sourceId?: string;
@@ -385,11 +409,11 @@ export function maxReachableScore(
   // Conservative: if the mapped check is NOT remediable, the component
   // stays at its current value (can't be lifted by autonomous action).
   let ceiling = 0;
-  ceiling += pickMax(health.embed_coverage_score, 35, classMap.get('missing_embeddings'));
-  ceiling += pickMax(health.link_density_score, 25, classMap.get('dead_links'));
-  ceiling += pickMax(health.timeline_coverage_score, 15, undefined);  // no current autofix
-  ceiling += pickMax(health.no_orphans_score, 15, classMap.get('orphan_pages'));
-  ceiling += pickMax(health.no_dead_links_score, 10, classMap.get('dead_links'));
+  ceiling += pickMax(automationComponent(health, 'knowledge_embed_coverage_score', 'embed_coverage_score'), 35, classMap.get('missing_embeddings'));
+  ceiling += pickMax(automationComponent(health, 'knowledge_link_density_score', 'link_density_score'), 25, classMap.get('dead_links'));
+  ceiling += pickMax(automationComponent(health, 'knowledge_timeline_coverage_score', 'timeline_coverage_score'), 15, undefined);
+  ceiling += pickMax(automationComponent(health, 'knowledge_no_islands_score', 'no_orphans_score'), 15, classMap.get('orphan_pages'));
+  ceiling += pickMax(automationComponent(health, 'knowledge_no_dead_links_score', 'no_dead_links_score'), 10, classMap.get('dead_links'));
   return Math.min(100, Math.round(ceiling));
 }
 

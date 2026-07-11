@@ -234,6 +234,71 @@ export function _cacheNamesForTests(): string[] {
  * snapshot is empty and stat-TTL becomes a no-op for this entry (used
  * by tests that drive synthetic manifests with no disk backing).
  */
+async function compileEffectiveManifest(
+  manifest: SchemaPackManifest,
+  loadByName: (name: string) => Promise<SchemaPackManifest>,
+  chain: string[],
+  opts: { onDepthWarn?: (depth: number, chain: string[]) => void },
+): Promise<{ manifest: SchemaPackManifest; chain: string[] }> {
+  if (chain.length > EXTENDS_DEPTH_HARD_CAP) {
+    throw new ExtendsChainTooDeepError(chain.length, chain);
+  }
+
+  const inheritedTypes = new Map<string, SchemaPackManifest['page_types'][number]>();
+  const inheritedLinks = new Map<string, SchemaPackManifest['link_types'][number]>();
+  const names = [...chain];
+
+  const merge = (source: SchemaPackManifest, typeNames?: ReadonlyArray<string>, linkNames?: ReadonlyArray<string>) => {
+    const types = typeNames
+      ? source.page_types.filter(type => typeNames.includes(type.name))
+      : source.page_types;
+    const links = linkNames
+      ? source.link_types.filter(link => linkNames.includes(link.name))
+      : source.link_types;
+    for (const type of types) inheritedTypes.set(type.name, type);
+    for (const link of links) inheritedLinks.set(link.name, link);
+  };
+
+  if (manifest.extends) {
+    const parentName = manifest.extends;
+    if (chain.includes(parentName)) {
+      throw new ExtendsChainTooDeepError(chain.length, [...chain, parentName]);
+    }
+    const depth = chain.length + 1;
+    if (depth > EXTENDS_DEPTH_WARN) opts.onDepthWarn?.(depth, [...chain, parentName]);
+    const parent = await loadByName(parentName);
+    const effectiveParent = await compileEffectiveManifest(parent, loadByName, [...chain, parentName], opts);
+    effectiveParent.chain.forEach(name => { if (!names.includes(name)) names.push(name); });
+    merge(effectiveParent.manifest);
+  }
+
+  for (const borrow of manifest.borrow_from ?? []) {
+    if (chain.includes(borrow.pack)) {
+      throw new ExtendsChainTooDeepError(chain.length, [...chain, borrow.pack]);
+    }
+    const borrowed = await loadByName(borrow.pack);
+    const effectiveBorrowed = await compileEffectiveManifest(
+      borrowed,
+      loadByName,
+      [...chain, borrow.pack],
+      opts,
+    );
+    effectiveBorrowed.chain.forEach(name => { if (!names.includes(name)) names.push(name); });
+    merge(effectiveBorrowed.manifest, borrow.types, borrow.link_types);
+  }
+
+  // A direct declaration replaces the complete inherited declaration.
+  merge(manifest);
+  return {
+    manifest: {
+      ...manifest,
+      page_types: Array.from(inheritedTypes.values()),
+      link_types: Array.from(inheritedLinks.values()),
+    },
+    chain: names,
+  };
+}
+
 export async function resolvePack(
   manifest: SchemaPackManifest,
   loadByName: (name: string) => Promise<SchemaPackManifest>,
@@ -254,33 +319,16 @@ export async function resolvePack(
     return existing.resolved;
   }
 
-  // Walk extends chain to enforce depth cap AND collect names for the
-  // cache snapshot (codex C6 — child cache entry must remember every
-  // parent so invalidatePackCache(parentName) can cascade).
-  const chain: string[] = [manifest.name];
-  let cursor: SchemaPackManifest | null = manifest;
-  while (cursor?.extends) {
-    const parentName = cursor.extends;
-    if (chain.includes(parentName)) {
-      throw new ExtendsChainTooDeepError(chain.length, [...chain, parentName]);
-    }
-    chain.push(parentName);
-    if (chain.length > EXTENDS_DEPTH_HARD_CAP) {
-      throw new ExtendsChainTooDeepError(chain.length, chain);
-    }
-    if (chain.length > EXTENDS_DEPTH_WARN) {
-      opts.onDepthWarn?.(chain.length, chain);
-    }
-    cursor = await loadByName(parentName);
-  }
-
-  // For v0.38 skeleton: closure is computed on the manifest itself.
-  // Full extends-merging (child-wins) is the v0.41+ T20 follow-up.
-  const alias_graph = buildAliasGraph(manifest);
-  const alias_closure_hash = await computeAliasClosureHash(manifest);
+  const effective = await compileEffectiveManifest(manifest, loadByName, [manifest.name], opts);
+  const chain = effective.chain;
+  const effectiveManifest = effective.manifest;
+  // Identity and manifest hash intentionally remain child-wire-stable.
+  // Alias closure, however, is computed over the effective declarations.
+  const alias_graph = buildAliasGraph(effectiveManifest);
+  const alias_closure_hash = await computeAliasClosureHash(effectiveManifest);
 
   const resolved: ResolvedPack = {
-    manifest,
+    manifest: effectiveManifest,
     identity: id,
     manifest_sha8: sha8,
     alias_closure_hash,

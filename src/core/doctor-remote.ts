@@ -235,6 +235,7 @@ export async function collectRemoteDoctorReport(
   if (!skipProbe) {
     checks.push(await runOrphanRatioCheck(config));
   }
+  if (!skipProbe) checks.push(await runKnowledgeHealthCheck(config));
 
   // 6. v0.31.11: thin-client version-drift check. Calls get_brain_identity
   // to compare local CLI version against remote brain version. Reports:
@@ -252,6 +253,27 @@ export async function collectRemoteDoctorReport(
   }
 
   return finalize(remote, checks, tokenRes.token.scope);
+}
+async function runKnowledgeHealthCheck(config: GBrainConfig): Promise<RemoteCheck> {
+  try {
+    const raw = await callRemoteTool(config, 'get_health', {}, { timeoutMs: 5000 });
+    const health = unpackToolResult<Record<string, unknown>>(raw);
+    const knowledge = typeof health.knowledge_brain_score === 'number';
+    const score = knowledge ? health.knowledge_brain_score as number : Number(health.brain_score ?? 100);
+    return {
+      name: 'brain_score',
+      status: score < 50 ? 'fail' : score < 70 ? 'warn' : 'ok',
+      message: `${knowledge ? 'Knowledge brain score' : 'Legacy brain score'} ${score}/100`,
+      detail: knowledge ? { knowledge_brain_score: score } : { legacy: true, brain_score: score },
+    };
+  } catch (e) {
+    return {
+      name: 'brain_score',
+      status: 'ok',
+      message: 'Could not query remote health (informational; not a doctor failure)',
+      detail: { network_error: e instanceof Error ? e.message : String(e) },
+    };
+  }
 }
 
 /**
@@ -273,13 +295,15 @@ export async function runOrphanRatioCheck(config: GBrainConfig): Promise<RemoteC
     total_linkable: number;
     total_pages: number;
     excluded: number;
+    selected_count?: number;
+    knowledge_link_expected_pages?: number;
   };
   let data: OrphanData;
   try {
     const raw = await callRemoteTool(
       config,
       'find_orphans',
-      { include_pseudo: false },
+      { include_pseudo: false, view: 'knowledge' },
       { timeoutMs: 5000 },
     );
     data = unpackToolResult<OrphanData>(raw);
@@ -291,10 +315,14 @@ export async function runOrphanRatioCheck(config: GBrainConfig): Promise<RemoteC
       detail: { network_error: e instanceof Error ? e.message : String(e) },
     };
   }
-  // Entity-count gate uses total_linkable as a proxy (the underlying op
-  // doesn't expose entity count directly; total_linkable is the same
-  // denominator the local check uses).
-  const entityCount = data.total_linkable;
+  // New servers expose selected_count and knowledge denominator. Legacy
+  // servers ignore view and retain the old fields, so project explicitly.
+  const entityCount = typeof data.knowledge_link_expected_pages === 'number'
+    ? data.knowledge_link_expected_pages
+    : data.total_linkable;
+  const orphanCount = typeof data.selected_count === 'number'
+    ? data.selected_count
+    : data.total_orphans;
   if (entityCount < 100) {
     return {
       name: 'orphan_ratio',
@@ -302,7 +330,7 @@ export async function runOrphanRatioCheck(config: GBrainConfig): Promise<RemoteC
       message: `Vacuous: ${entityCount} linkable pages (<100). Orphan ratio not meaningful at this scale.`,
     };
   }
-  const ratio = entityCount > 0 ? data.total_orphans / entityCount : 0;
+  const ratio = entityCount > 0 ? orphanCount / entityCount : 0;
   const pct = (ratio * 100).toFixed(0);
   // Operator-pointing hint per D11 — thin-client users can't run the fix
   // locally; point them at the brain server's operator.

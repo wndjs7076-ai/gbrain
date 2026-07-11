@@ -13,6 +13,9 @@
  */
 
 import type { BrainEngine } from '../core/engine.ts';
+import type { GBrainConfig } from '../core/config.ts';
+import { resolveCompiledHealthPolicy } from '../core/health-policy-service.ts';
+import { resolveHealthPolicyForType } from '../core/schema-pack/health-policy.ts';
 import { createProgress, startHeartbeat } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts';
 
@@ -24,12 +27,31 @@ export interface OrphanPage {
   domain: string;
 }
 
+export type OrphanView = 'legacy' | 'knowledge' | 'source' | 'all';
+
+export interface RoleAwareOrphanPage extends OrphanPage {
+  source_id: string;
+  type: string;
+  role: 'knowledge' | 'source' | 'excluded';
+  link_expected: boolean;
+  timeline_expected: boolean;
+}
 export interface OrphanResult {
   orphans: OrphanPage[];
   total_orphans: number;
   total_linkable: number;
   total_pages: number;
   excluded: number;
+  view?: OrphanView;
+  selected_pages?: RoleAwareOrphanPage[];
+  selected_count?: number;
+  role_counts?: {
+    knowledge_no_inbound_pages: number;
+    source_no_inbound_pages: number;
+    excluded_no_inbound_pages: number;
+  };
+  role_definitions?: { predicate: 'no_live_inbound'; policy_version: 1 };
+  policy_metadata?: unknown;
 }
 
 // --- Filter constants ---
@@ -127,7 +149,14 @@ export async function queryOrphanPages(
  */
 export async function findOrphans(
   engine: BrainEngine,
-  opts: { includePseudo?: boolean; sourceId?: string; sourceIds?: string[] } = {},
+  opts: {
+    includePseudo?: boolean;
+    sourceId?: string;
+    sourceIds?: string[];
+    view?: OrphanView;
+    cfg?: GBrainConfig | null;
+    remote?: boolean;
+  } = {},
 ): Promise<OrphanResult> {
   const includePseudo = !!opts.includePseudo;
   // v0.41.29.0: `sourceId` (scalar, from `--source` + single-source MCP
@@ -194,6 +223,46 @@ export async function findOrphans(
 
   const excluded = allOrphans.length - filtered.length;
 
+  const view = opts.view ?? 'legacy';
+  const policy = await resolveCompiledHealthPolicy(engine, {
+    cfg: opts.cfg ?? null,
+    remote: opts.remote === true,
+    scope: sourceIds ? { sourceIds } : sourceId ? { sourceId } : undefined,
+  });
+  const roleRows = await engine.executeRaw<{
+    source_id: string | null; type: string | null; slug: string; title: string; domain: string | null;
+  }>(
+    `SELECT p.source_id, p.type, p.slug, COALESCE(p.title, p.slug) AS title,
+            p.frontmatter->>'domain' AS domain
+       FROM pages p
+      WHERE p.deleted_at IS NULL
+        ${sourceIds ? 'AND p.source_id = ANY($1::text[])' : sourceId ? 'AND p.source_id = $1' : ''}
+        AND NOT EXISTS (
+          SELECT 1 FROM links l JOIN pages src ON src.id = l.from_page_id
+          WHERE l.to_page_id = p.id AND src.deleted_at IS NULL
+        )
+      ORDER BY p.slug`,
+    sourceIds ? [sourceIds] : sourceId ? [sourceId] : [],
+  );
+  const classified: RoleAwareOrphanPage[] = roleRows.map((row) => {
+    const source = row.source_id ?? 'default';
+    const binding = resolveHealthPolicyForType(policy, source, row.type ?? '');
+    return {
+      source_id: source, type: row.type ?? '', slug: row.slug, title: row.title,
+      domain: deriveDomain(row.domain, row.slug), role: binding.role,
+      link_expected: binding.link_expected, timeline_expected: binding.timeline_expected,
+    };
+  });
+  const role_counts = {
+    knowledge_no_inbound_pages: classified.filter((r) => r.role === 'knowledge').length,
+    source_no_inbound_pages: classified.filter((r) => r.role === 'source').length,
+    excluded_no_inbound_pages: classified.filter((r) => r.role === 'excluded').length,
+  };
+  const candidates = includePseudo ? classified : classified.filter((r) => !shouldExclude(r.slug));
+  const selected_pages = candidates.filter((r) =>
+    view === 'knowledge' ? r.role === 'knowledge' && r.link_expected :
+    view === 'source' ? r.role === 'source' : true,
+  );
   return {
     orphans,
     total_orphans: orphans.length,
@@ -203,6 +272,12 @@ export async function findOrphans(
     total_linkable: total - excludedAll,
     total_pages: total,
     excluded,
+    view,
+    selected_pages,
+    selected_count: selected_pages.length,
+    role_counts,
+    role_definitions: { predicate: 'no_live_inbound', policy_version: 1 },
+    policy_metadata: policy.metadata,
   };
 }
 
@@ -258,6 +333,15 @@ export async function runOrphans(engine: BrainEngine, args: string[]) {
   const json = args.includes('--json');
   const count = args.includes('--count');
   const includePseudo = args.includes('--include-pseudo');
+  const viewIndex = args.indexOf('--view');
+  const viewExplicit = viewIndex >= 0;
+  const viewValue = viewExplicit ? args[viewIndex + 1] : undefined;
+  const validViews = new Set<OrphanView>(['legacy', 'knowledge', 'source', 'all']);
+  if (viewExplicit && (!viewValue || !validViews.has(viewValue as OrphanView))) {
+    console.error('--view must be one of: legacy, knowledge, source, all');
+    return;
+  }
+  const view = (viewValue as OrphanView | undefined) ?? 'legacy';
   // v0.41.29.0: explicit `--source <id>` scopes the orphan scan to one
   // source. Omitted → brain-wide (unchanged). Raw explicit-flag parse on
   // purpose — NOT resolveSourceWithTier, which would pick a default source
@@ -279,6 +363,7 @@ Options:
   --count           Output just the number of orphans
   --include-pseudo  Include auto-generated and pseudo pages in results
   --source <id>     Scope the scan to one brain source (default: brain-wide)
+  --view <legacy|knowledge|source|all>
   --help, -h        Show this help
 
 Output (default): grouped by domain, sorted alphabetically within each group
@@ -287,10 +372,16 @@ Summary line: N orphans out of M linkable pages (K total; K-M excluded)
     return;
   }
 
-  const result = await findOrphans(engine, { includePseudo, sourceId });
+  const result = await findOrphans(engine, {
+    includePseudo,
+    sourceId,
+    view,
+    cfg: (await import('../core/config.ts')).loadConfig(),
+    remote: false,
+  });
 
   if (count) {
-    console.log(String(result.total_orphans));
+    console.log(String(viewExplicit ? result.selected_count ?? 0 : result.total_orphans));
     return;
   }
 
@@ -300,4 +391,10 @@ Summary line: N orphans out of M linkable pages (K total; K-M excluded)
   }
 
   console.log(formatOrphansText(result));
+  if (viewExplicit) {
+    const selectedPages = result.selected_pages ?? [];
+    const lines = [`\n${result.selected_count ?? selectedPages.length} ${view} orphan pages`];
+    for (const page of selectedPages) lines.push(`  ${page.slug}  ${page.title}`);
+    console.log(lines.join('\n'));
+  }
 }

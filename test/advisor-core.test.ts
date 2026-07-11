@@ -97,6 +97,18 @@ describe('collect-usage-shape', () => {
     expect(ids).toContain('low_embed_coverage');
     expect(ids).toContain('orphan_pages');
   });
+  test('prefers knowledge score and labels legacy-only health explicitly', async () => {
+    const engine = {
+      getStats: async () => ({ page_count: 10, chunk_count: 0, embedded_count: 0, link_count: 0, tag_count: 0, timeline_entry_count: 0, pages_by_type: {} }),
+      getHealth: async () => ({
+        page_count: 10, embed_coverage: 1, stale_pages: 0, orphan_pages: 0, missing_embeddings: 0,
+        brain_score: 95, knowledge_brain_score: 35, dead_links: 0, link_coverage: 1, timeline_coverage: 1, most_connected: [],
+        embed_coverage_score: 35, link_density_score: 25, timeline_coverage_score: 15, no_orphans_score: 15, no_dead_links_score: 10,
+      }),
+    };
+    const out = await collectUsageShape.collect(ctx(engine as never));
+    expect(out.some((f) => /knowledge|legacy/i.test(`${f.title} ${f.id} ${f.fix.command_argv ?? ''}`))).toBe(true);
+  });
 
   test('empty brain → no findings', async () => {
     const engine = { getStats: async () => ({ page_count: 0, chunk_count: 0, embedded_count: 0, link_count: 0, tag_count: 0, timeline_entry_count: 0, pages_by_type: {} }) };

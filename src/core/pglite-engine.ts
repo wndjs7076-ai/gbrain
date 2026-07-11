@@ -5079,6 +5079,80 @@ export class PGLiteEngine implements BrainEngine {
     };
   }
 
+  async getPolicyAwareHealth(query: { scope?: import('./schema-pack/health-policy.ts').HealthPolicyScope; policy: import('./schema-pack/health-policy.ts').CompiledHealthPolicy }): Promise<import('./types.ts').PolicyAwareHealth> {
+    const ids = query.scope?.sourceIds ?? (query.scope?.sourceId ? [query.scope.sourceId] : undefined);
+    const params: unknown[] = [JSON.stringify(query.policy.bindings)];
+    const scopeSql = ids?.length ? ` AND p.source_id IN (${ids.map((_, i) => `$${i + 2}`).join(',')})` : '';
+    if (ids) params.push(...ids);
+    const [r] = await this.executeRaw<Record<string, unknown>>(
+      `WITH c AS (
+         SELECT p.id,p.source_id,p.type,
+           COALESCE(b.role, CASE WHEN p.type IN ('source','source-material') THEN 'source' ELSE 'knowledge' END) role,
+           COALESCE(b.link_expected, CASE WHEN p.type IN ('source','source-material') THEN false ELSE true END) link_expected,
+           COALESCE(b.timeline_expected,false) timeline_expected
+         FROM pages p LEFT JOIN LATERAL (
+           SELECT x->>'role' role, (x->>'link_expected')::boolean link_expected, (x->>'timeline_expected')::boolean timeline_expected
+           FROM jsonb_array_elements($1::text::jsonb) x
+           WHERE x->>'source_id'=p.source_id AND x->>'type'=p.type LIMIT 1
+         ) b ON true WHERE p.deleted_at IS NULL${scopeSql}
+       ), live AS (SELECT * FROM c),
+       nums AS (
+         SELECT
+          (SELECT count(*) FROM live WHERE role='knowledge') knowledge_pages,
+          (SELECT count(*) FROM live WHERE role='source') source_pages,
+          (SELECT count(*) FROM live WHERE role='excluded') excluded_pages,
+          (SELECT count(*) FROM live WHERE role='knowledge' AND link_expected) knowledge_expected,
+          (SELECT count(*) FROM live WHERE role='knowledge' AND timeline_expected) timeline_expected,
+          (SELECT count(*) FROM live a WHERE role='knowledge' AND link_expected AND NOT EXISTS (SELECT 1 FROM links l JOIN pages s ON s.id=l.from_page_id AND s.deleted_at IS NULL WHERE l.to_page_id=a.id)) knowledge_no_inbound,
+          (SELECT count(*) FROM live a WHERE role='source' AND NOT EXISTS (SELECT 1 FROM links l JOIN pages s ON s.id=l.from_page_id AND s.deleted_at IS NULL WHERE l.to_page_id=a.id)) source_no_inbound,
+          (SELECT count(*) FROM live a WHERE role='excluded' AND NOT EXISTS (SELECT 1 FROM links l JOIN pages s ON s.id=l.from_page_id AND s.deleted_at IS NULL WHERE l.to_page_id=a.id)) excluded_no_inbound,
+          (SELECT count(*) FROM live a WHERE role='knowledge' AND link_expected AND NOT EXISTS (SELECT 1 FROM links l JOIN pages s ON s.id=l.from_page_id AND s.deleted_at IS NULL JOIN pages d ON d.id=l.to_page_id AND d.deleted_at IS NULL WHERE l.to_page_id=a.id) AND NOT EXISTS (SELECT 1 FROM links l JOIN pages d ON d.id=l.to_page_id AND d.deleted_at IS NULL WHERE l.from_page_id=a.id)) knowledge_islands,
+          (SELECT count(*) FROM live a WHERE role='source' AND NOT EXISTS (SELECT 1 FROM links l JOIN pages s ON s.id=l.from_page_id AND s.deleted_at IS NULL WHERE l.to_page_id=a.id) AND NOT EXISTS (SELECT 1 FROM links l JOIN pages d ON d.id=l.to_page_id AND d.deleted_at IS NULL WHERE l.from_page_id=a.id)) source_islands,
+          (SELECT count(*) FROM live a WHERE role='excluded' AND NOT EXISTS (SELECT 1 FROM links l JOIN pages s ON s.id=l.from_page_id AND s.deleted_at IS NULL WHERE l.to_page_id=a.id) AND NOT EXISTS (SELECT 1 FROM links l JOIN pages d ON d.id=l.to_page_id AND d.deleted_at IS NULL WHERE l.from_page_id=a.id)) excluded_islands,
+          (SELECT count(*) FROM links l JOIN pages s ON s.id=l.from_page_id AND s.deleted_at IS NULL JOIN pages d ON d.id=l.to_page_id AND d.deleted_at IS NULL JOIN live a ON a.id=s.id WHERE a.role='knowledge' AND a.link_expected) link_num,
+          (SELECT count(DISTINCT a.id) FROM live a JOIN timeline_entries t ON t.page_id=a.id WHERE a.role='knowledge' AND a.timeline_expected) timeline_num,
+          (SELECT count(*) FROM content_chunks WHERE embedded_at IS NOT NULL)::float / GREATEST((SELECT count(*) FROM content_chunks),1)::float embed_cov,
+          (SELECT count(*) FROM links l WHERE NOT EXISTS (SELECT 1 FROM pages p WHERE p.id=l.to_page_id)) dead_links,
+          (SELECT count(*) FROM pages) page_count
+       ) SELECT * FROM nums`,
+      params,
+    );
+    const n = (k: string) => Number(r?.[k] ?? 0);
+    const expected = n('knowledge_expected');
+    const timelineExpected = n('timeline_expected');
+    const pageCount = n('page_count');
+    const linkDensity = expected ? Math.min(n('link_num') / expected, 1) : 1;
+    const timelineCoverage = timelineExpected ? Math.min(n('timeline_num') / timelineExpected, 1) : 1;
+    const noIslands = expected ? 1 - n('knowledge_islands') / expected : 1;
+    const scores = [
+      pageCount === 0 ? 35 : Math.round(n('embed_cov') * 35),
+      Math.round(linkDensity * 25),
+      Math.round(timelineCoverage * 15),
+      Math.round(noIslands * 15),
+      pageCount === 0 ? 10 : Math.round((1 - Math.min(n('dead_links') / pageCount, 1)) * 10),
+    ];
+    return {
+      knowledge_metric_version: 1,
+      policy_metadata: query.policy.metadata,
+      live_role_counts: { knowledge_pages: n('knowledge_pages'), source_pages: n('source_pages'), excluded_pages: n('excluded_pages') },
+      knowledge_link_expected_pages: expected,
+      knowledge_timeline_expected_pages: timelineExpected,
+      knowledge_no_inbound_pages: n('knowledge_no_inbound'),
+      knowledge_island_pages: n('knowledge_islands'),
+      source_no_inbound_pages: n('source_no_inbound'),
+      source_island_pages: n('source_islands'),
+      excluded_no_inbound_pages: n('excluded_no_inbound'),
+      excluded_island_pages: n('excluded_islands'),
+      knowledge_link_density: linkDensity,
+      knowledge_timeline_coverage: timelineCoverage,
+      knowledge_brain_score: scores.reduce((a, b) => a + b, 0),
+      knowledge_embed_coverage_score: scores[0],
+      knowledge_link_density_score: scores[1],
+      knowledge_timeline_coverage_score: scores[2],
+      knowledge_no_islands_score: scores[3],
+      knowledge_no_dead_links_score: scores[4],
+    };
+  }
   // Ingest log
   async logIngest(entry: IngestLogInput): Promise<void> {
     // v0.31.2 (codex P1 #3): source_id threaded so multi-source brains can

@@ -74,7 +74,7 @@ describe('embeddingProviderConfigured (recipe-aware helper)', () => {
  * to an invariant the doctor-remediate loop assumes.
  */
 
-function makeHealth(overrides: Partial<BrainHealth> = {}): BrainHealth {
+function makeHealth(overrides: Partial<BrainHealth> & Record<string, unknown> = {}): BrainHealth & Record<string, unknown> {
   return {
     page_count: 100,
     embed_coverage: 1.0,
@@ -96,12 +96,47 @@ function makeHealth(overrides: Partial<BrainHealth> = {}): BrainHealth {
 }
 
 describe('computeRecommendations', () => {
+  test('knowledge score and components are preferred while legacy shape remains supported', () => {
+    const knowledge = makeHealth({
+      brain_score: 12,
+      embed_coverage_score: 1,
+      link_density_score: 1,
+      timeline_coverage_score: 1,
+      no_orphans_score: 1,
+      no_dead_links_score: 1,
+      knowledge_brain_score: 88,
+      knowledge_embed_coverage_score: 30,
+      knowledge_link_density_score: 22,
+      knowledge_timeline_coverage_score: 14,
+      knowledge_no_islands_score: 12,
+      knowledge_no_dead_links_score: 10,
+    });
+    const legacy = makeHealth({ brain_score: 12 });
+    expect(maxReachableScore(knowledge, [
+      { check: 'source_island_pages', status: 'human_only' },
+    ])).toBe(88);
+    expect(maxReachableScore(legacy, [])).toBe(100);
+  });
+
+  test('source islands are informational and never become remediation steps', () => {
+    const health = makeHealth({
+      brain_score: 60,
+      source_island_pages: 9,
+      knowledge_island_pages: 9,
+      knowledge_brain_score: 60,
+    });
+    const recs = computeRecommendations(health, {
+      repoPath: '/brain',
+      embeddingProviderConfigured: true,
+    });
+    expect(recs.some((r) => /island/i.test(r.id) || /island/i.test(r.rationale))).toBe(false);
+  });
+
   test('healthy brain (score 100) produces empty plan', () => {
     const health = makeHealth();
     const recs = computeRecommendations(health, { repoPath: '/brain', embeddingProviderConfigured: true });
     expect(recs).toEqual([]);
   });
-
   test('missing embeddings produces embed.stale remediation', () => {
     const health = makeHealth({ missing_embeddings: 1432, brain_score: 65 });
     const recs = computeRecommendations(health, { repoPath: '/brain', embeddingProviderConfigured: true });

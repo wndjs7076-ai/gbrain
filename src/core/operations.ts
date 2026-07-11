@@ -8,6 +8,7 @@ import { resolve, relative, sep } from 'path';
 import type { BrainEngine } from './engine.ts';
 import { clampSearchLimit } from './engine.ts';
 import type { GBrainConfig } from './config.ts';
+import { loadConfig } from './config.ts';
 import type { PageType } from './types.ts';
 import { importFromContent } from './import-file.ts';
 import { writePageThrough } from './write-through.ts';
@@ -2195,7 +2196,14 @@ const get_health: Operation = {
   description: 'Brain health dashboard (embed coverage, stale pages, orphans)',
   params: {},
   handler: async (ctx) => {
-    return ctx.engine.getHealth();
+    const { getPolicyAwareHealth } = await import('./health-policy-service.ts');
+    const legacy = await ctx.engine.getHealth();
+    const policy = await getPolicyAwareHealth(ctx.engine, {
+      cfg: loadConfig(),
+      remote: ctx.remote,
+      scope: sourceScopeOpts(ctx),
+    });
+    return { ...legacy, ...policy };
   },
   scope: 'admin',
   cliHints: { name: 'health' },
@@ -3210,6 +3218,11 @@ const find_orphans: Operation = {
       type: 'boolean',
       description: 'Include auto-generated and pseudo pages (default: false)',
     },
+    view: {
+      type: 'string',
+      enum: ['legacy', 'knowledge', 'source', 'all'],
+      description: 'Optional additive role-aware orphan view (default: legacy)',
+    },
   },
   scope: 'read',
   handler: async (ctx, p) => {
@@ -3223,6 +3236,9 @@ const find_orphans: Operation = {
     return findOrphans(ctx.engine, {
       includePseudo: (p.include_pseudo as boolean) || false,
       ...sourceScopeOpts(ctx),
+      view: p.view as 'legacy' | 'knowledge' | 'source' | 'all' | undefined,
+      cfg: loadConfig(),
+      remote: ctx.remote,
     });
   },
   cliHints: { name: 'orphans', hidden: true },

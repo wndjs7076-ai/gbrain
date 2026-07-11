@@ -29,6 +29,31 @@ export const collectUsageShape: AdvisorCollector = {
 
     try {
       const health = await ctx.engine.getHealth();
+      const knowledgeScore = (health as any).knowledge_brain_score;
+      const knowledgeIslands = (health as any).knowledge_island_pages;
+      const sourceIslands = (health as any).source_island_pages;
+      if (knowledgeScore !== undefined && knowledgeScore < 70) {
+        findings.push({
+          id: 'knowledge_health',
+          severity: 'warn',
+          title: `Knowledge health score is ${knowledgeScore}/100.`,
+          detail: `${knowledgeIslands ?? 0} knowledge page${knowledgeIslands === 1 ? '' : 's'} is islanded.`,
+          fix: { command_argv: ['gbrain', 'doctor'] },
+          collector: 'usage-shape',
+          ask_user: true,
+        });
+      }
+      if (sourceIslands > 0) {
+        findings.push({
+          id: 'source_islands_info',
+          severity: 'info',
+          title: `${sourceIslands} source page${sourceIslands === 1 ? '' : 's'} is islanded.`,
+          detail: 'Source material is informational evidence; source islands do not require linking or remediation.',
+          fix: { command_argv: null },
+          collector: 'usage-shape',
+          ask_user: false,
+        });
+      }
       if (health.embed_coverage < 0.7 && health.missing_embeddings > 0) {
         findings.push({
           id: 'low_embed_coverage',
@@ -40,12 +65,13 @@ export const collectUsageShape: AdvisorCollector = {
           ask_user: true,
         });
       }
-      if (health.orphan_pages > 0) {
+      if ((health as any).knowledge_island_pages ?? health.orphan_pages) {
+        const count = (health as any).knowledge_island_pages ?? health.orphan_pages;
         findings.push({
           id: 'orphan_pages',
           severity: 'info',
-          title: `${health.orphan_pages} page${health.orphan_pages === 1 ? ' has' : 's have'} no links in or out.`,
-          detail: 'Orphaned pages do not surface through graph traversal — connect or review them.',
+          title: `${count} page${count === 1 ? ' has' : 's have'} no links in or out.`,
+          detail: 'Orphaned knowledge pages do not surface through graph traversal — connect or review them.',
           fix: { command_argv: ['gbrain', 'orphans'] },
           collector: 'usage-shape',
           ask_user: true,
