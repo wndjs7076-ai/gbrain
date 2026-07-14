@@ -16,7 +16,7 @@ import type {
   NewFact, FactListOpts, FactsHealth,
   SourceRow,
 } from './engine.ts';
-import { MAX_SEARCH_LIMIT, clampSearchLimit } from './engine.ts';
+import { MAX_SEARCH_LIMIT, clampSearchLimit, normalizeHealthScope } from './engine.ts';
 import { withRetry, BULK_RETRY_OPTS, resolveBulkRetryOpts, computeNextDelay, type BatchAuditSite } from './retry.ts';
 import { logBatchRetry as auditLogBatchRetry, logBatchExhausted as auditLogBatchExhausted } from './audit/batch-retry-audit.ts';
 import { runMigrations } from './migrate.ts';
@@ -518,7 +518,11 @@ export class PGLiteEngine implements BrainEngine {
         EXISTS (SELECT 1 FROM information_schema.columns
                 WHERE table_schema='public' AND table_name='pages' AND column_name='embedding_signature') AS pages_embedding_signature_exists,
         EXISTS (SELECT 1 FROM information_schema.columns
-                WHERE table_schema='public' AND table_name='pages' AND column_name='links_extracted_at') AS pages_links_extracted_at_exists
+                WHERE table_schema='public' AND table_name='pages' AND column_name='links_extracted_at') AS pages_links_extracted_at_exists,
+        EXISTS (SELECT 1 FROM information_schema.tables
+                WHERE table_schema='public' AND table_name='timeline_entries') AS timeline_entries_exists,
+        EXISTS (SELECT 1 FROM information_schema.columns
+                WHERE table_schema='public' AND table_name='timeline_entries' AND column_name='event_page_id') AS timeline_event_page_id_exists
     `);
     const probe = rows[0] as {
       pages_exists: boolean;
@@ -561,6 +565,8 @@ export class PGLiteEngine implements BrainEngine {
       pages_generation_exists: boolean;
       pages_embedding_signature_exists: boolean;
       pages_links_extracted_at_exists: boolean;
+      timeline_entries_exists: boolean;
+      timeline_event_page_id_exists: boolean;
     };
 
     const needsPagesBootstrap = probe.pages_exists && !probe.source_id_exists;
@@ -637,6 +643,8 @@ export class PGLiteEngine implements BrainEngine {
     // it; pre-v112 brains crash without the column, so bootstrap adds it before
     // the CREATE INDEX runs. v112 runs later via runMigrations and is idempotent.
     const needsPagesLinksExtractedAt = probe.pages_exists && !probe.pages_links_extracted_at_exists;
+    // v121: schema-blob indexes reference event_page_id before migrations run.
+    const needsTimelineEventPageId = probe.timeline_entries_exists && !probe.timeline_event_page_id_exists;
 
     // Fresh installs (no tables yet) and modern brains both no-op.
     if (!needsPagesBootstrap && !needsLinksBootstrap && !needsChunksBootstrap
@@ -648,7 +656,8 @@ export class PGLiteEngine implements BrainEngine {
         && !needsPagesProvenance
         && !needsContextualRetrievalColumns && !needsPagesGeneration
         && !needsPagesEmbeddingSignature
-        && !needsPagesLinksExtractedAt) return;
+        && !needsPagesLinksExtractedAt
+        && !needsTimelineEventPageId) return;
 
     process.stderr.write('  Pre-v0.21 brain detected, applying forward-reference bootstrap\n');
 
@@ -893,6 +902,14 @@ export class PGLiteEngine implements BrainEngine {
       // v112 runs later via runMigrations and is idempotent.
       await this.db.exec(`
         ALTER TABLE pages ADD COLUMN IF NOT EXISTS links_extracted_at TIMESTAMPTZ;
+      `);
+    }
+
+    if (needsTimelineEventPageId) {
+      // Add only the forward-referenced column. Migration v121 remains the
+      // source of truth for the FK and indexes and runs idempotently afterward.
+      await this.db.exec(`
+        ALTER TABLE timeline_entries ADD COLUMN IF NOT EXISTS event_page_id INTEGER;
       `);
     }
   }
@@ -4586,7 +4603,7 @@ export class PGLiteEngine implements BrainEngine {
 
   async searchTakes(
     query: string,
-    opts: { limit?: number; takesHoldersAllowList?: string[] } = {},
+    opts: SearchOpts & { takesHoldersAllowList?: string[] } = {},
   ): Promise<TakeHit[]> {
     const limit = clampSearchLimit(opts.limit, 30, 100);
     const { rows } = await this.db.query(
@@ -4598,16 +4615,24 @@ export class PGLiteEngine implements BrainEngine {
        WHERE t.active
          AND t.claim % $1
          AND ($2::text[] IS NULL OR t.holder = ANY($2::text[]))
+         AND ($4::text[] IS NULL OR p.source_id = ANY($4::text[]))
+         AND ($5::text IS NULL OR p.source_id = $5::text)
        ORDER BY score DESC, t.weight DESC
        LIMIT $3`,
-      [query, opts.takesHoldersAllowList ?? null, limit]
+      [
+        query,
+        opts.takesHoldersAllowList ?? null,
+        limit,
+        opts.sourceIds && opts.sourceIds.length > 0 ? opts.sourceIds : null,
+        opts.sourceIds && opts.sourceIds.length > 0 ? null : (opts.sourceId ?? null),
+      ]
     );
     return rows as unknown as TakeHit[];
   }
 
   async searchTakesVector(
     embedding: Float32Array,
-    opts: { limit?: number; takesHoldersAllowList?: string[] } = {},
+    opts: SearchOpts & { takesHoldersAllowList?: string[] } = {},
   ): Promise<TakeHit[]> {
     const limit = clampSearchLimit(opts.limit, 30, 100);
     const vec = `[${Array.from(embedding).join(',')}]`;
@@ -4620,9 +4645,17 @@ export class PGLiteEngine implements BrainEngine {
        WHERE t.active
          AND t.embedding IS NOT NULL
          AND ($2::text[] IS NULL OR t.holder = ANY($2::text[]))
+         AND ($4::text[] IS NULL OR p.source_id = ANY($4::text[]))
+         AND ($5::text IS NULL OR p.source_id = $5::text)
        ORDER BY t.embedding <=> $1::vector
        LIMIT $3`,
-      [vec, opts.takesHoldersAllowList ?? null, limit]
+      [
+        vec,
+        opts.takesHoldersAllowList ?? null,
+        limit,
+        opts.sourceIds && opts.sourceIds.length > 0 ? opts.sourceIds : null,
+        opts.sourceIds && opts.sourceIds.length > 0 ? null : (opts.sourceId ?? null),
+      ]
     );
     return rows as unknown as TakeHit[];
   }
@@ -4983,59 +5016,159 @@ export class PGLiteEngine implements BrainEngine {
     };
   }
 
-  async getHealth(): Promise<BrainHealth> {
+  async getHealth(opts?: { sourceId?: string; sourceIds?: string[] }): Promise<BrainHealth> {
     // Combined metrics from master (brain_score components: dead_links, link_count,
     // pages_with_timeline) and v0.10.3 graph layer (link_coverage, timeline_coverage,
     // most_connected). Both coexist: master's brain_score is the composite
     // dashboard, v0.10.3 metrics give entity-page-level granularity.
-    const { rows: [h] } = await this.db.query(`
-      WITH entity_pages AS (
-        SELECT id, slug FROM pages WHERE type IN ('person', 'company')
-      )
-      SELECT
-        (SELECT count(*) FROM pages) as page_count,
-        (SELECT count(*) FROM content_chunks WHERE embedded_at IS NOT NULL)::float /
-          GREATEST((SELECT count(*) FROM content_chunks), 1)::float as embed_coverage,
-        (SELECT count(*) FROM pages p
-         WHERE p.updated_at < (SELECT MAX(te.created_at) FROM timeline_entries te WHERE te.page_id = p.id)
-        ) as stale_pages,
-        -- Bug 11 — orphan = islanded (no inbound AND no outbound).
-        -- See BrainHealth.orphan_pages docstring; docs updated to match this.
-        (SELECT count(*) FROM pages p
-         WHERE NOT EXISTS (SELECT 1 FROM links l WHERE l.to_page_id = p.id)
-           AND NOT EXISTS (SELECT 1 FROM links l WHERE l.from_page_id = p.id)
-        ) as orphan_pages,
-        (SELECT count(*) FROM links l
-         WHERE NOT EXISTS (SELECT 1 FROM pages p WHERE p.id = l.to_page_id)
-        ) as dead_links,
-        (SELECT count(*) FROM content_chunks WHERE embedded_at IS NULL) as missing_embeddings,
-        (SELECT count(*) FROM links) as link_count,
-        (SELECT count(DISTINCT page_id) FROM timeline_entries) as pages_with_timeline,
-        (SELECT count(*) FROM entity_pages e
-         WHERE EXISTS (SELECT 1 FROM links l WHERE l.to_page_id = e.id))::float /
-          GREATEST((SELECT count(*) FROM entity_pages), 1)::float as link_coverage,
-        (SELECT count(*) FROM entity_pages e
-         WHERE EXISTS (SELECT 1 FROM timeline_entries te WHERE te.page_id = e.id))::float /
-          GREATEST((SELECT count(*) FROM entity_pages), 1)::float as timeline_coverage
-    `);
+    const scope = normalizeHealthScope(opts);
+    const sourceIds = scope?.sourceIds;
+    const sourceFilter = sourceIds ? sourceIds.map((_, index) => `$${index + 1}`).join(', ') : '';
+    let h: Record<string, unknown>;
+    let connected: Array<{ slug: string; link_count: number }>;
 
-    // Top 5 most connected entities by total link count (in + out).
-    const { rows: connected } = await this.db.query(`
-      SELECT p.slug,
-             (SELECT count(*) FROM links l WHERE l.from_page_id = p.id OR l.to_page_id = p.id)::int as link_count
-      FROM pages p
-      WHERE p.type IN ('person', 'company')
-      ORDER BY link_count DESC
-      LIMIT 5
-    `);
+    if (sourceIds) {
+      const { rows } = await this.db.query(
+        `WITH scoped_pages AS (
+           SELECT id, slug, type, updated_at
+           FROM pages
+           WHERE source_id IN (${sourceFilter})
+         ),
+         scoped_links AS (
+           SELECT l.*
+           FROM links l
+           JOIN scoped_pages from_page ON from_page.id = l.from_page_id
+           JOIN scoped_pages to_page ON to_page.id = l.to_page_id
+         ),
+         entity_pages AS (
+           SELECT id, slug FROM scoped_pages WHERE type IN ('person', 'company')
+         )
+         SELECT
+           (SELECT count(*) FROM scoped_pages) as page_count,
+           (SELECT count(*) FROM content_chunks c
+            JOIN scoped_pages p ON p.id = c.page_id
+            WHERE c.embedded_at IS NOT NULL)::float /
+             GREATEST((SELECT count(*) FROM content_chunks c
+                       JOIN scoped_pages p ON p.id = c.page_id), 1)::float as embed_coverage,
+           (SELECT count(*) FROM scoped_pages p
+            WHERE p.updated_at < (
+              SELECT MAX(te.created_at)
+              FROM timeline_entries te
+              WHERE te.page_id = p.id
+                AND (te.event_page_id IS NULL OR EXISTS (
+                  SELECT 1 FROM scoped_pages event_page WHERE event_page.id = te.event_page_id
+                ))
+            )
+           ) as stale_pages,
+           (SELECT count(*) FROM scoped_pages p
+            WHERE NOT EXISTS (SELECT 1 FROM scoped_links l WHERE l.to_page_id = p.id)
+              AND NOT EXISTS (SELECT 1 FROM scoped_links l WHERE l.from_page_id = p.id)
+           ) as orphan_pages,
+           (SELECT count(*) FROM links l
+            JOIN scoped_pages from_page ON from_page.id = l.from_page_id
+            WHERE NOT EXISTS (SELECT 1 FROM scoped_pages to_page WHERE to_page.id = l.to_page_id)
+           ) as dead_links,
+           (SELECT count(*) FROM content_chunks c
+            JOIN scoped_pages p ON p.id = c.page_id
+            WHERE c.embedded_at IS NULL) as missing_embeddings,
+           (SELECT count(*) FROM scoped_links) as link_count,
+           (SELECT count(DISTINCT te.page_id)
+            FROM timeline_entries te
+            JOIN scoped_pages p ON p.id = te.page_id
+            WHERE te.event_page_id IS NULL OR EXISTS (
+              SELECT 1 FROM scoped_pages event_page WHERE event_page.id = te.event_page_id
+            )
+           ) as pages_with_timeline,
+           (SELECT count(*) FROM entity_pages e
+            WHERE EXISTS (SELECT 1 FROM scoped_links l WHERE l.to_page_id = e.id))::float /
+             GREATEST((SELECT count(*) FROM entity_pages), 1)::float as link_coverage,
+           (SELECT count(*) FROM entity_pages e
+            WHERE EXISTS (
+              SELECT 1 FROM timeline_entries te
+              WHERE te.page_id = e.id
+                AND (te.event_page_id IS NULL OR EXISTS (
+                  SELECT 1 FROM scoped_pages event_page WHERE event_page.id = te.event_page_id
+                ))
+            ))::float /
+             GREATEST((SELECT count(*) FROM entity_pages), 1)::float as timeline_coverage`,
+        sourceIds,
+      );
+      h = rows[0] as Record<string, unknown>;
 
-    const r = h as Record<string, unknown>;
-    const pageCount = Number(r.page_count);
-    const embedCoverage = Number(r.embed_coverage);
-    const orphanPages = Number(r.orphan_pages);
-    const deadLinks = Number(r.dead_links);
-    const linkCount = Number(r.link_count);
-    const pagesWithTimeline = Number(r.pages_with_timeline);
+      const { rows: scopedConnected } = await this.db.query(
+        `WITH scoped_pages AS (
+           SELECT id, slug, type
+           FROM pages
+           WHERE source_id IN (${sourceFilter})
+         ),
+         scoped_links AS (
+           SELECT l.*
+           FROM links l
+           JOIN scoped_pages from_page ON from_page.id = l.from_page_id
+           JOIN scoped_pages to_page ON to_page.id = l.to_page_id
+         )
+         SELECT p.slug,
+                (SELECT count(*) FROM scoped_links l
+                 WHERE l.from_page_id = p.id OR l.to_page_id = p.id)::int as link_count
+         FROM scoped_pages p
+         WHERE p.type IN ('person', 'company')
+         ORDER BY link_count DESC
+         LIMIT 5`,
+        sourceIds,
+      );
+      connected = scopedConnected as { slug: string; link_count: number }[];
+    } else {
+      // Keep the original queries byte-for-byte equivalent for unscoped callers,
+      // including their treatment of dangling links and pre-existing rows.
+      const { rows } = await this.db.query(`
+        WITH entity_pages AS (
+          SELECT id, slug FROM pages WHERE type IN ('person', 'company')
+        )
+        SELECT
+          (SELECT count(*) FROM pages) as page_count,
+          (SELECT count(*) FROM content_chunks WHERE embedded_at IS NOT NULL)::float /
+            GREATEST((SELECT count(*) FROM content_chunks), 1)::float as embed_coverage,
+          (SELECT count(*) FROM pages p
+           WHERE p.updated_at < (SELECT MAX(te.created_at) FROM timeline_entries te WHERE te.page_id = p.id)
+          ) as stale_pages,
+          -- Bug 11 — orphan = islanded (no inbound AND no outbound).
+          -- See BrainHealth.orphan_pages docstring; docs updated to match this.
+          (SELECT count(*) FROM pages p
+           WHERE NOT EXISTS (SELECT 1 FROM links l WHERE l.to_page_id = p.id)
+             AND NOT EXISTS (SELECT 1 FROM links l WHERE l.from_page_id = p.id)
+          ) as orphan_pages,
+          (SELECT count(*) FROM links l
+           WHERE NOT EXISTS (SELECT 1 FROM pages p WHERE p.id = l.to_page_id)
+          ) as dead_links,
+          (SELECT count(*) FROM content_chunks WHERE embedded_at IS NULL) as missing_embeddings,
+          (SELECT count(*) FROM links) as link_count,
+          (SELECT count(DISTINCT page_id) FROM timeline_entries) as pages_with_timeline,
+          (SELECT count(*) FROM entity_pages e
+           WHERE EXISTS (SELECT 1 FROM links l WHERE l.to_page_id = e.id))::float /
+            GREATEST((SELECT count(*) FROM entity_pages), 1)::float as link_coverage,
+          (SELECT count(*) FROM entity_pages e
+           WHERE EXISTS (SELECT 1 FROM timeline_entries te WHERE te.page_id = e.id))::float /
+            GREATEST((SELECT count(*) FROM entity_pages), 1)::float as timeline_coverage
+      `);
+      h = rows[0] as Record<string, unknown>;
+
+      const { rows: unscopedConnected } = await this.db.query(`
+        SELECT p.slug,
+               (SELECT count(*) FROM links l WHERE l.from_page_id = p.id OR l.to_page_id = p.id)::int as link_count
+        FROM pages p
+        WHERE p.type IN ('person', 'company')
+        ORDER BY link_count DESC
+        LIMIT 5
+      `);
+      connected = unscopedConnected as { slug: string; link_count: number }[];
+    }
+
+    const pageCount = Number(h.page_count);
+    const embedCoverage = Number(h.embed_coverage);
+    const orphanPages = Number(h.orphan_pages);
+    const deadLinks = Number(h.dead_links);
+    const linkCount = Number(h.link_count);
+    const pagesWithTimeline = Number(h.pages_with_timeline);
 
     const linkDensity = pageCount > 0 ? Math.min(linkCount / pageCount, 1) : 0;
     const timelineCoverageDensity = pageCount > 0 ? Math.min(pagesWithTimeline / pageCount, 1) : 0;
@@ -5060,14 +5193,14 @@ export class PGLiteEngine implements BrainEngine {
     return {
       page_count: pageCount,
       embed_coverage: embedCoverage,
-      stale_pages: Number(r.stale_pages),
+      stale_pages: Number(h.stale_pages),
       orphan_pages: orphanPages,
-      missing_embeddings: Number(r.missing_embeddings),
+      missing_embeddings: Number(h.missing_embeddings),
       brain_score: brainScore,
       dead_links: deadLinks,
-      link_coverage: Number(r.link_coverage),
-      timeline_coverage: Number(r.timeline_coverage),
-      most_connected: (connected as { slug: string; link_count: number }[]).map(c => ({
+      link_coverage: Number(h.link_coverage),
+      timeline_coverage: Number(h.timeline_coverage),
+      most_connected: connected.map(c => ({
         slug: c.slug,
         link_count: Number(c.link_count),
       })),
@@ -5080,10 +5213,12 @@ export class PGLiteEngine implements BrainEngine {
   }
 
   async getPolicyAwareHealth(query: { scope?: import('./schema-pack/health-policy.ts').HealthPolicyScope; policy: import('./schema-pack/health-policy.ts').CompiledHealthPolicy }): Promise<import('./types.ts').PolicyAwareHealth> {
-    const ids = query.scope?.sourceIds ?? (query.scope?.sourceId ? [query.scope.sourceId] : undefined);
+    const scope = normalizeHealthScope(query.scope);
+    const ids = scope?.sourceIds;
     const params: unknown[] = [JSON.stringify(query.policy.bindings)];
-    const scopeSql = ids?.length ? ` AND p.source_id IN (${ids.map((_, i) => `$${i + 2}`).join(',')})` : '';
+    const scopeSql = ids ? ` AND p.source_id IN (${ids.map((_, i) => `$${i + 2}`).join(',')})` : '';
     if (ids) params.push(...ids);
+    const deadLinkTarget = scope ? 'live' : 'pages';
     const [r] = await this.executeRaw<Record<string, unknown>>(
       `WITH c AS (
          SELECT p.id,p.source_id,p.type,
@@ -5096,24 +5231,29 @@ export class PGLiteEngine implements BrainEngine {
            WHERE x->>'source_id'=p.source_id AND x->>'type'=p.type LIMIT 1
          ) b ON true WHERE p.deleted_at IS NULL${scopeSql}
        ), live AS (SELECT * FROM c),
-       nums AS (
+       live_knowledge AS (SELECT * FROM live WHERE role='knowledge'),
+       knowledge_chunks AS (
+         SELECT cc.embedded_at
+         FROM content_chunks cc
+         JOIN live_knowledge p ON p.id=cc.page_id
+       ), nums AS (
          SELECT
-          (SELECT count(*) FROM live WHERE role='knowledge') knowledge_pages,
+          (SELECT count(*) FROM live_knowledge) knowledge_pages,
           (SELECT count(*) FROM live WHERE role='source') source_pages,
           (SELECT count(*) FROM live WHERE role='excluded') excluded_pages,
-          (SELECT count(*) FROM live WHERE role='knowledge' AND link_expected) knowledge_expected,
-          (SELECT count(*) FROM live WHERE role='knowledge' AND timeline_expected) timeline_expected,
-          (SELECT count(*) FROM live a WHERE role='knowledge' AND link_expected AND NOT EXISTS (SELECT 1 FROM links l JOIN pages s ON s.id=l.from_page_id AND s.deleted_at IS NULL WHERE l.to_page_id=a.id)) knowledge_no_inbound,
-          (SELECT count(*) FROM live a WHERE role='source' AND NOT EXISTS (SELECT 1 FROM links l JOIN pages s ON s.id=l.from_page_id AND s.deleted_at IS NULL WHERE l.to_page_id=a.id)) source_no_inbound,
-          (SELECT count(*) FROM live a WHERE role='excluded' AND NOT EXISTS (SELECT 1 FROM links l JOIN pages s ON s.id=l.from_page_id AND s.deleted_at IS NULL WHERE l.to_page_id=a.id)) excluded_no_inbound,
-          (SELECT count(*) FROM live a WHERE role='knowledge' AND link_expected AND NOT EXISTS (SELECT 1 FROM links l JOIN pages s ON s.id=l.from_page_id AND s.deleted_at IS NULL JOIN pages d ON d.id=l.to_page_id AND d.deleted_at IS NULL WHERE l.to_page_id=a.id) AND NOT EXISTS (SELECT 1 FROM links l JOIN pages d ON d.id=l.to_page_id AND d.deleted_at IS NULL WHERE l.from_page_id=a.id)) knowledge_islands,
-          (SELECT count(*) FROM live a WHERE role='source' AND NOT EXISTS (SELECT 1 FROM links l JOIN pages s ON s.id=l.from_page_id AND s.deleted_at IS NULL WHERE l.to_page_id=a.id) AND NOT EXISTS (SELECT 1 FROM links l JOIN pages d ON d.id=l.to_page_id AND d.deleted_at IS NULL WHERE l.from_page_id=a.id)) source_islands,
-          (SELECT count(*) FROM live a WHERE role='excluded' AND NOT EXISTS (SELECT 1 FROM links l JOIN pages s ON s.id=l.from_page_id AND s.deleted_at IS NULL WHERE l.to_page_id=a.id) AND NOT EXISTS (SELECT 1 FROM links l JOIN pages d ON d.id=l.to_page_id AND d.deleted_at IS NULL WHERE l.from_page_id=a.id)) excluded_islands,
-          (SELECT count(*) FROM links l JOIN pages s ON s.id=l.from_page_id AND s.deleted_at IS NULL JOIN pages d ON d.id=l.to_page_id AND d.deleted_at IS NULL JOIN live a ON a.id=s.id WHERE a.role='knowledge' AND a.link_expected) link_num,
-          (SELECT count(DISTINCT a.id) FROM live a JOIN timeline_entries t ON t.page_id=a.id WHERE a.role='knowledge' AND a.timeline_expected) timeline_num,
-          (SELECT count(*) FROM content_chunks WHERE embedded_at IS NOT NULL)::float / GREATEST((SELECT count(*) FROM content_chunks),1)::float embed_cov,
-          (SELECT count(*) FROM links l WHERE NOT EXISTS (SELECT 1 FROM pages p WHERE p.id=l.to_page_id)) dead_links,
-          (SELECT count(*) FROM pages) page_count
+          (SELECT count(*) FROM live_knowledge WHERE link_expected) knowledge_expected,
+          (SELECT count(*) FROM live_knowledge WHERE timeline_expected) timeline_expected,
+          (SELECT count(*) FROM live_knowledge a WHERE link_expected AND NOT EXISTS (SELECT 1 FROM links l JOIN live_knowledge s ON s.id=l.from_page_id WHERE l.to_page_id=a.id)) knowledge_no_inbound,
+          (SELECT count(*) FROM live a WHERE role='source' AND NOT EXISTS (SELECT 1 FROM links l JOIN live s ON s.id=l.from_page_id WHERE l.to_page_id=a.id)) source_no_inbound,
+          (SELECT count(*) FROM live a WHERE role='excluded' AND NOT EXISTS (SELECT 1 FROM links l JOIN live s ON s.id=l.from_page_id WHERE l.to_page_id=a.id)) excluded_no_inbound,
+          (SELECT count(*) FROM live_knowledge a WHERE link_expected AND NOT EXISTS (SELECT 1 FROM links l JOIN live_knowledge s ON s.id=l.from_page_id WHERE l.to_page_id=a.id) AND NOT EXISTS (SELECT 1 FROM links l JOIN live_knowledge d ON d.id=l.to_page_id WHERE l.from_page_id=a.id)) knowledge_islands,
+          (SELECT count(*) FROM live a WHERE role='source' AND NOT EXISTS (SELECT 1 FROM links l JOIN live s ON s.id=l.from_page_id WHERE l.to_page_id=a.id) AND NOT EXISTS (SELECT 1 FROM links l JOIN live d ON d.id=l.to_page_id WHERE l.from_page_id=a.id)) source_islands,
+          (SELECT count(*) FROM live a WHERE role='excluded' AND NOT EXISTS (SELECT 1 FROM links l JOIN live s ON s.id=l.from_page_id WHERE l.to_page_id=a.id) AND NOT EXISTS (SELECT 1 FROM links l JOIN live d ON d.id=l.to_page_id WHERE l.from_page_id=a.id)) excluded_islands,
+          (SELECT count(*) FROM links l JOIN live_knowledge s ON s.id=l.from_page_id AND s.link_expected JOIN live_knowledge d ON d.id=l.to_page_id) link_num,
+          (SELECT count(DISTINCT a.id) FROM live_knowledge a JOIN timeline_entries t ON t.page_id=a.id WHERE a.timeline_expected) timeline_num,
+          (SELECT count(*) FROM knowledge_chunks WHERE embedded_at IS NOT NULL)::float / GREATEST((SELECT count(*) FROM knowledge_chunks),1)::float embed_cov,
+          (SELECT count(*) FROM links l JOIN live_knowledge s ON s.id=l.from_page_id WHERE NOT EXISTS (SELECT 1 FROM ${deadLinkTarget} d WHERE d.id=l.to_page_id)) dead_links,
+          (SELECT count(*) FROM live_knowledge) page_count
        ) SELECT * FROM nums`,
       params,
     );

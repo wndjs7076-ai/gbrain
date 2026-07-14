@@ -1,10 +1,10 @@
 /**
  * Engine Parity E2E
  *
- * Codex flagged that searchKeyword behavior differs structurally between
- * the two engines (Postgres uses a CTE that ranks pages then picks best
- * chunk; PGLite returns chunks directly). Without verification, source-aware
- * ranking could pass on PGLite and silently fail on Postgres.
+ * searchKeyword differs structurally between the two engines: Postgres uses
+ * a CTE that ranks pages then picks the best chunk, while PGLite returns
+ * chunks directly. Parity coverage ensures source-aware ranking remains
+ * semantically equivalent.
  *
  * Strategy: seed identical corpora into both engines, run identical queries,
  * assert top-5 slug ordering matches.
@@ -14,9 +14,10 @@
  */
 
 import { compileHealthPolicy } from '../../src/core/schema-pack/health-policy.ts';
-import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
-import type { ChunkInput, SearchResult } from '../../src/core/types.ts';
+import { resetPgliteState } from '../helpers/reset-pglite.ts';
+import type { BrainHealth, ChunkInput, PolicyAwareHealth, SearchResult } from '../../src/core/types.ts';
 import type { BrainEngine } from '../../src/core/engine.ts';
 import { hasDatabase, setupDB, teardownDB, getEngine } from './helpers.ts';
 
@@ -705,54 +706,707 @@ describeBoth('Engine parity — federated sourceIds[] secondary reads (#2200)', 
   });
 });
 describeBoth('Engine parity — source-aware policy health', () => {
-const policy = compileHealthPolicy([
-  { source_id: 'source-a', manifest: { page_types: [{ name: 'concept', health_policy: { role: 'knowledge', link_expected: true, timeline_expected: false } }] } } as any,
-  { source_id: 'source-b', manifest: { page_types: [{ name: 'note', health_policy: { role: 'source', link_expected: false, timeline_expected: false } }] } } as any,
-]);
+  const policy = compileHealthPolicy([
+    {
+      source_id: 'source-a',
+      manifest: {
+        page_types: [
+          { name: 'concept', health_policy: { role: 'knowledge', link_expected: true, timeline_expected: false } },
+          { name: 'note', health_policy: { role: 'knowledge', link_expected: true, timeline_expected: false } },
+          { name: 'meeting', health_policy: { role: 'knowledge', link_expected: true, timeline_expected: true } },
+          { name: 'excluded-note', health_policy: { role: 'excluded', link_expected: false, timeline_expected: false } },
+        ],
+      },
+    } as any,
+    {
+      source_id: 'source-b',
+      manifest: {
+        page_types: [
+          { name: 'note', health_policy: { role: 'source', link_expected: false, timeline_expected: false } },
+        ],
+      },
+    } as any,
+  ]);
 
   let pg: BrainEngine;
   let lite: PGLiteEngine;
+
+  async function page(engine: BrainEngine, slug: string, sourceId: string, type: string) {
+    await engine.putPage(
+      slug,
+      { type: type as any, title: slug, compiled_truth: 'synthetic', timeline: '' },
+      { sourceId },
+    );
+  }
+
+  async function chunk(engine: BrainEngine, slug: string, sourceId: string) {
+    await engine.upsertChunks(
+      slug,
+      [{ chunk_index: 0, chunk_text: 'synthetic evidence', chunk_source: 'compiled_truth' }],
+      { sourceId },
+    );
+  }
+
+  async function embeddedChunk(engine: BrainEngine, slug: string, sourceId: string) {
+    await chunk(engine, slug, sourceId);
+    await engine.executeRaw(
+      `UPDATE content_chunks c
+          SET embedded_at = NOW()
+         FROM pages p
+        WHERE p.id = c.page_id AND p.source_id = $1 AND p.slug = $2`,
+      [sourceId, slug],
+    );
+  }
+
+  async function link(
+    engine: BrainEngine,
+    from: string,
+    to: string,
+    fromSourceId = 'source-a',
+    toSourceId = 'source-a',
+  ) {
+    await engine.addLink(
+      from,
+      to,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { fromSourceId, toSourceId },
+    );
+  }
+
+  async function seedBoth(seed: (engine: BrainEngine) => Promise<void>) {
+    for (const engine of [pg, lite]) {
+      await seed(engine);
+    }
+  }
+
+  function health(
+    fields: Omit<PolicyAwareHealth, 'policy_metadata'>,
+  ): PolicyAwareHealth {
+    return { ...fields, policy_metadata: policy.metadata };
+  }
+
+  async function expectPolicyHealth(
+    expected: PolicyAwareHealth,
+    scope?: { sourceId?: string; sourceIds?: string[] },
+  ) {
+    const [postgres, pglite] = await Promise.all([
+      pg.getPolicyAwareHealth({ policy, scope }),
+      lite.getPolicyAwareHealth({ policy, scope }),
+    ]);
+
+    expect(postgres).toEqual(pglite);
+    expect(postgres).toEqual(expected);
+  }
 
   beforeAll(async () => {
     pg = await setupDB();
     lite = new PGLiteEngine();
     await lite.connect({});
     await lite.initSchema();
-    for (const eng of [pg, lite]) {
-      await eng.executeRaw(`INSERT INTO sources (id, name) VALUES ('source-a', 'source-a'), ('source-b', 'source-b') ON CONFLICT (id) DO NOTHING`);
-      await eng.putPage('concept/root-a', { type: 'concept', title: 'root-a', compiled_truth: 'synthetic', timeline: '' }, { sourceId: 'source-a' });
-      await eng.putPage('concept/root-b', { type: 'concept', title: 'root-b', compiled_truth: 'synthetic', timeline: '' }, { sourceId: 'source-a' });
-      await eng.putPage('note/leaf-a', { type: 'note', title: 'leaf-a', compiled_truth: 'synthetic', timeline: '' }, { sourceId: 'source-b' });
-    }
   }, 90_000);
+
+  beforeEach(async () => {
+    await pg.executeRaw('TRUNCATE pages CASCADE');
+    await resetPgliteState(lite);
+    await seedBoth(async engine => {
+      await engine.executeRaw(
+        `INSERT INTO sources (id, name)
+         VALUES ('source-a', 'source-a'), ('source-b', 'source-b')
+         ON CONFLICT (id) DO NOTHING`,
+      );
+    });
+  });
 
   afterAll(async () => {
     await lite.disconnect();
     await teardownDB();
   }, 30_000);
 
-  test('empty/source-heavy/source-light normalized outputs and soft-delete exclusion match', async () => {
-    const pgHealth = await pg.getPolicyAwareHealth({ policy: policy as any });
-    const liteHealth = await lite.getPolicyAwareHealth({ policy: policy as any });
-    expect(pgHealth.live_role_counts).toEqual(liteHealth.live_role_counts);
-    expect(pgHealth.knowledge_link_expected_pages).toBe(liteHealth.knowledge_link_expected_pages);
-    expect(pgHealth.knowledge_no_inbound_pages).toBe(liteHealth.knowledge_no_inbound_pages);
-    expect(pgHealth.knowledge_island_pages).toBe(liteHealth.knowledge_island_pages);
-    expect(pgHealth.source_no_inbound_pages).toBe(liteHealth.source_no_inbound_pages);
-    expect(pgHealth.source_island_pages).toBe(liteHealth.source_island_pages);
-    expect(pgHealth.excluded_no_inbound_pages).toBe(liteHealth.excluded_no_inbound_pages);
-    expect(pgHealth.excluded_island_pages).toBe(liteHealth.excluded_island_pages);
-    expect(pgHealth.knowledge_brain_score).toBe(liteHealth.knowledge_brain_score);
+  test('empty graph returns complete zero-universe parity', async () => {
+    await expectPolicyHealth(health({
+      knowledge_metric_version: 1,
+      live_role_counts: { knowledge_pages: 0, source_pages: 0, excluded_pages: 0 },
+      knowledge_link_expected_pages: 0,
+      knowledge_timeline_expected_pages: 0,
+      knowledge_no_inbound_pages: 0,
+      knowledge_island_pages: 0,
+      source_no_inbound_pages: 0,
+      source_island_pages: 0,
+      excluded_no_inbound_pages: 0,
+      excluded_island_pages: 0,
+      knowledge_link_density: 1,
+      knowledge_timeline_coverage: 1,
+      knowledge_brain_score: 100,
+      knowledge_embed_coverage_score: 35,
+      knowledge_link_density_score: 25,
+      knowledge_timeline_coverage_score: 15,
+      knowledge_no_islands_score: 15,
+      knowledge_no_dead_links_score: 10,
+    }));
   });
 
-  test('multi-source scope remains divergent by source and retrieval remains available', async () => {
-    const [pgA, liteA] = await Promise.all([
-      pg.getPolicyAwareHealth({ policy, scope: { sourceId: 'source-a' } }),
-      lite.getPolicyAwareHealth({ policy, scope: { sourceId: 'source-a' } }),
+  test('source-only embedded pages do not earn knowledge embedding points', async () => {
+    await seedBoth(async engine => {
+      await page(engine, 'k/index', 'source-a', 'concept');
+      await page(engine, 'k/linked', 'source-a', 'concept');
+      await link(engine, 'k/index', 'k/linked');
+      for (const slug of ['sources/a', 'sources/b', 'sources/c', 'sources/d']) {
+        await page(engine, slug, 'source-b', 'note');
+        await embeddedChunk(engine, slug, 'source-b');
+      }
+    });
+
+    await expectPolicyHealth(health({
+      knowledge_metric_version: 1,
+      live_role_counts: { knowledge_pages: 2, source_pages: 4, excluded_pages: 0 },
+      knowledge_link_expected_pages: 2,
+      knowledge_timeline_expected_pages: 0,
+      knowledge_no_inbound_pages: 1,
+      knowledge_island_pages: 0,
+      source_no_inbound_pages: 4,
+      source_island_pages: 4,
+      excluded_no_inbound_pages: 0,
+      excluded_island_pages: 0,
+      knowledge_link_density: 0.5,
+      knowledge_timeline_coverage: 1,
+      knowledge_brain_score: 53,
+      knowledge_embed_coverage_score: 0,
+      knowledge_link_density_score: 13,
+      knowledge_timeline_coverage_score: 15,
+      knowledge_no_islands_score: 15,
+      knowledge_no_dead_links_score: 10,
+    }));
+  });
+
+  test('source-light live-link graph reaches full knowledge score while source island stays informational', async () => {
+    await seedBoth(async engine => {
+      for (const slug of ['k/a', 'k/b', 'k/c', 'k/d']) {
+        await page(engine, slug, 'source-a', 'concept');
+        await embeddedChunk(engine, slug, 'source-a');
+      }
+      await page(engine, 'sources/only', 'source-b', 'note');
+      await embeddedChunk(engine, 'sources/only', 'source-b');
+      await link(engine, 'k/a', 'k/b');
+      await link(engine, 'k/a', 'k/c');
+      await link(engine, 'k/a', 'k/d');
+      await link(engine, 'k/d', 'k/a');
+    });
+
+    await expectPolicyHealth(health({
+      knowledge_metric_version: 1,
+      live_role_counts: { knowledge_pages: 4, source_pages: 1, excluded_pages: 0 },
+      knowledge_link_expected_pages: 4,
+      knowledge_timeline_expected_pages: 0,
+      knowledge_no_inbound_pages: 0,
+      knowledge_island_pages: 0,
+      source_no_inbound_pages: 1,
+      source_island_pages: 1,
+      excluded_no_inbound_pages: 0,
+      excluded_island_pages: 0,
+      knowledge_link_density: 1,
+      knowledge_timeline_coverage: 1,
+      knowledge_brain_score: 100,
+      knowledge_embed_coverage_score: 35,
+      knowledge_link_density_score: 25,
+      knowledge_timeline_coverage_score: 15,
+      knowledge_no_islands_score: 15,
+      knowledge_no_dead_links_score: 10,
+    }));
+  });
+
+  test('soft-deleted candidates and endpoints use only live graph predicates in both engines', async () => {
+    await seedBoth(async engine => {
+      await page(engine, 'k/deleted-source', 'source-a', 'concept');
+      await page(engine, 'k/target', 'source-a', 'concept');
+      await page(engine, 'k/outbound', 'source-a', 'concept');
+      await page(engine, 'sources/deleted-target', 'source-b', 'note');
+      await link(engine, 'k/deleted-source', 'k/target');
+      await link(engine, 'k/outbound', 'sources/deleted-target', 'source-a', 'source-b');
+      await engine.executeRaw(
+        `UPDATE pages
+            SET deleted_at = NOW()
+          WHERE (source_id = 'source-a' AND slug = 'k/deleted-source')
+             OR (source_id = 'source-b' AND slug = 'sources/deleted-target')`,
+      );
+    });
+
+    await expectPolicyHealth(health({
+      knowledge_metric_version: 1,
+      live_role_counts: { knowledge_pages: 2, source_pages: 0, excluded_pages: 0 },
+      knowledge_link_expected_pages: 2,
+      knowledge_timeline_expected_pages: 0,
+      knowledge_no_inbound_pages: 2,
+      knowledge_island_pages: 2,
+      source_no_inbound_pages: 0,
+      source_island_pages: 0,
+      excluded_no_inbound_pages: 0,
+      excluded_island_pages: 0,
+      knowledge_link_density: 0,
+      knowledge_timeline_coverage: 1,
+      knowledge_brain_score: 25,
+      knowledge_embed_coverage_score: 0,
+      knowledge_link_density_score: 0,
+      knowledge_timeline_coverage_score: 15,
+      knowledge_no_islands_score: 0,
+      knowledge_no_dead_links_score: 10,
+    }));
+  });
+
+  test('timeline coverage includes only timeline-expected live knowledge pages in both engines', async () => {
+    await seedBoth(async engine => {
+      await page(engine, 'meetings/one', 'source-a', 'meeting');
+      await page(engine, 'meetings/two', 'source-a', 'meeting');
+      await page(engine, 'sources/timeline', 'source-b', 'note');
+      await engine.addTimelineEntry(
+        'meetings/one',
+        { date: '2026-01-01', summary: 'Synthetic meeting' },
+        { sourceId: 'source-a' },
+      );
+      await engine.addTimelineEntry(
+        'sources/timeline',
+        { date: '2026-01-01', summary: 'Synthetic source event' },
+        { sourceId: 'source-b' },
+      );
+    });
+
+    await expectPolicyHealth(health({
+      knowledge_metric_version: 1,
+      live_role_counts: { knowledge_pages: 2, source_pages: 1, excluded_pages: 0 },
+      knowledge_link_expected_pages: 2,
+      knowledge_timeline_expected_pages: 2,
+      knowledge_no_inbound_pages: 2,
+      knowledge_island_pages: 2,
+      source_no_inbound_pages: 1,
+      source_island_pages: 1,
+      excluded_no_inbound_pages: 0,
+      excluded_island_pages: 0,
+      knowledge_link_density: 0,
+      knowledge_timeline_coverage: 0.5,
+      knowledge_brain_score: 18,
+      knowledge_embed_coverage_score: 0,
+      knowledge_link_density_score: 0,
+      knowledge_timeline_coverage_score: 8,
+      knowledge_no_islands_score: 0,
+      knowledge_no_dead_links_score: 10,
+    }));
+  });
+
+  test('canonical policy health scope normalizes scalar, federated, fallback, and unscoped reads in both engines', async () => {
+    await seedBoth(async engine => {
+      await page(engine, 'shared/note', 'source-a', 'note');
+      await page(engine, 'shared/note', 'source-b', 'note');
+    });
+
+    const sourceA = health({
+      knowledge_metric_version: 1,
+      live_role_counts: { knowledge_pages: 1, source_pages: 0, excluded_pages: 0 },
+      knowledge_link_expected_pages: 1,
+      knowledge_timeline_expected_pages: 0,
+      knowledge_no_inbound_pages: 1,
+      knowledge_island_pages: 1,
+      source_no_inbound_pages: 0,
+      source_island_pages: 0,
+      excluded_no_inbound_pages: 0,
+      excluded_island_pages: 0,
+      knowledge_link_density: 0,
+      knowledge_timeline_coverage: 1,
+      knowledge_brain_score: 25,
+      knowledge_embed_coverage_score: 0,
+      knowledge_link_density_score: 0,
+      knowledge_timeline_coverage_score: 15,
+      knowledge_no_islands_score: 0,
+      knowledge_no_dead_links_score: 10,
+    });
+    const sourceB = health({
+      knowledge_metric_version: 1,
+      live_role_counts: { knowledge_pages: 0, source_pages: 1, excluded_pages: 0 },
+      knowledge_link_expected_pages: 0,
+      knowledge_timeline_expected_pages: 0,
+      knowledge_no_inbound_pages: 0,
+      knowledge_island_pages: 0,
+      source_no_inbound_pages: 1,
+      source_island_pages: 1,
+      excluded_no_inbound_pages: 0,
+      excluded_island_pages: 0,
+      knowledge_link_density: 1,
+      knowledge_timeline_coverage: 1,
+      knowledge_brain_score: 100,
+      knowledge_embed_coverage_score: 35,
+      knowledge_link_density_score: 25,
+      knowledge_timeline_coverage_score: 15,
+      knowledge_no_islands_score: 15,
+      knowledge_no_dead_links_score: 10,
+    });
+    const unscoped = health({
+      knowledge_metric_version: 1,
+      live_role_counts: { knowledge_pages: 1, source_pages: 1, excluded_pages: 0 },
+      knowledge_link_expected_pages: 1,
+      knowledge_timeline_expected_pages: 0,
+      knowledge_no_inbound_pages: 1,
+      knowledge_island_pages: 1,
+      source_no_inbound_pages: 1,
+      source_island_pages: 1,
+      excluded_no_inbound_pages: 0,
+      excluded_island_pages: 0,
+      knowledge_link_density: 0,
+      knowledge_timeline_coverage: 1,
+      knowledge_brain_score: 25,
+      knowledge_embed_coverage_score: 0,
+      knowledge_link_density_score: 0,
+      knowledge_timeline_coverage_score: 15,
+      knowledge_no_islands_score: 0,
+      knowledge_no_dead_links_score: 10,
+    });
+
+    await expectPolicyHealth(sourceA, { sourceId: 'source-a' });
+    await expectPolicyHealth(sourceA, { sourceIds: ['source-a'] });
+    await expectPolicyHealth(sourceB, { sourceId: 'source-b' });
+    await expectPolicyHealth(sourceB, { sourceIds: ['source-b'] });
+    await expectPolicyHealth(sourceB, {
+      sourceId: 'source-a',
+      sourceIds: ['source-b', '', 'source-b'],
+    });
+    await expectPolicyHealth(sourceA, { sourceId: 'source-a', sourceIds: [] });
+    await expectPolicyHealth(sourceA, { sourceId: 'source-a', sourceIds: [''] });
+    await expectPolicyHealth(unscoped, { sourceId: '', sourceIds: [''] });
+  });
+  test('scoped dead links do not reveal whether a foreign target exists in either engine', async () => {
+    await seedBoth(async engine => {
+      await page(engine, 'k/sender', 'source-a', 'concept');
+      await page(engine, 'foreign/target', 'source-b', 'concept');
+      await link(engine, 'k/sender', 'foreign/target', 'source-a', 'source-b');
+    });
+
+    const scoped = health({
+      knowledge_metric_version: 1,
+      live_role_counts: { knowledge_pages: 1, source_pages: 0, excluded_pages: 0 },
+      knowledge_link_expected_pages: 1,
+      knowledge_timeline_expected_pages: 0,
+      knowledge_no_inbound_pages: 1,
+      knowledge_island_pages: 1,
+      source_no_inbound_pages: 0,
+      source_island_pages: 0,
+      excluded_no_inbound_pages: 0,
+      excluded_island_pages: 0,
+      knowledge_link_density: 0,
+      knowledge_timeline_coverage: 1,
+      knowledge_brain_score: 15,
+      knowledge_embed_coverage_score: 0,
+      knowledge_link_density_score: 0,
+      knowledge_timeline_coverage_score: 15,
+      knowledge_no_islands_score: 0,
+      knowledge_no_dead_links_score: 0,
+    });
+    const unscoped = health({
+      knowledge_metric_version: 1,
+      live_role_counts: { knowledge_pages: 2, source_pages: 0, excluded_pages: 0 },
+      knowledge_link_expected_pages: 2,
+      knowledge_timeline_expected_pages: 0,
+      knowledge_no_inbound_pages: 1,
+      knowledge_island_pages: 0,
+      source_no_inbound_pages: 0,
+      source_island_pages: 0,
+      excluded_no_inbound_pages: 0,
+      excluded_island_pages: 0,
+      knowledge_link_density: 0.5,
+      knowledge_timeline_coverage: 1,
+      knowledge_brain_score: 53,
+      knowledge_embed_coverage_score: 0,
+      knowledge_link_density_score: 13,
+      knowledge_timeline_coverage_score: 15,
+      knowledge_no_islands_score: 15,
+      knowledge_no_dead_links_score: 10,
+    });
+
+    await expectPolicyHealth(scoped, { sourceId: 'source-a' });
+    await expectPolicyHealth(unscoped);
+
+    await seedBoth(async engine => {
+      await engine.executeRaw(
+        `DELETE FROM links
+          WHERE from_page_id = (SELECT id FROM pages WHERE source_id = 'source-a' AND slug = 'k/sender')
+            AND to_page_id = (SELECT id FROM pages WHERE source_id = 'source-b' AND slug = 'foreign/target')`,
+      );
+      await engine.executeRaw('ALTER TABLE links DROP CONSTRAINT IF EXISTS links_to_page_id_fkey');
+      await engine.executeRaw(
+        `INSERT INTO links (from_page_id, to_page_id)
+         SELECT id, -1 FROM pages WHERE source_id = 'source-a' AND slug = 'k/sender'`,
+      );
+    });
+
+    await expectPolicyHealth(scoped, { sourceId: 'source-a' });
+  });
+  test('scoped knowledge scoring treats out-of-scope and absent targets as unresolved within the visible graph', async () => {
+    await seedBoth(async engine => {
+      await page(engine, 'k/a', 'source-a', 'concept');
+      await page(engine, 'k/b', 'source-a', 'concept');
+      await page(engine, 'sources/local', 'source-a', 'source');
+      await page(engine, 'excluded/local', 'source-a', 'excluded-note');
+      await page(engine, 'k/deleted', 'source-a', 'concept');
+      await page(engine, 'foreign/k', 'source-b', 'concept');
+
+      await embeddedChunk(engine, 'k/a', 'source-a');
+      await embeddedChunk(engine, 'k/b', 'source-a');
+      for (const [slug, sourceId] of [
+        ['sources/local', 'source-a'],
+        ['excluded/local', 'source-a'],
+        ['k/deleted', 'source-a'],
+        ['foreign/k', 'source-b'],
+      ] as const) {
+        await chunk(engine, slug, sourceId);
+      }
+
+      await link(engine, 'k/a', 'k/b');
+      await link(engine, 'k/a', 'sources/local');
+      await link(engine, 'k/a', 'excluded/local');
+      await link(engine, 'k/a', 'foreign/k', 'source-a', 'source-b');
+      await link(engine, 'sources/local', 'k/a');
+      await link(engine, 'excluded/local', 'k/a');
+      await link(engine, 'k/deleted', 'k/a');
+      await link(engine, 'foreign/k', 'k/a', 'source-b', 'source-a');
+      await engine.executeRaw(
+        `UPDATE pages
+            SET deleted_at = NOW()
+          WHERE source_id = 'source-a' AND slug = 'k/deleted'`,
+      );
+      await engine.executeRaw('ALTER TABLE links DROP CONSTRAINT IF EXISTS links_to_page_id_fkey');
+      await engine.executeRaw(
+        `INSERT INTO links (from_page_id, to_page_id)
+         SELECT id, -1
+           FROM pages
+          WHERE source_id = 'source-a' AND slug = 'k/a'`,
+      );
+    });
+
+    await expectPolicyHealth(health({
+      knowledge_metric_version: 1,
+      live_role_counts: { knowledge_pages: 2, source_pages: 1, excluded_pages: 1 },
+      knowledge_link_expected_pages: 2,
+      knowledge_timeline_expected_pages: 0,
+      knowledge_no_inbound_pages: 1,
+      knowledge_island_pages: 0,
+      source_no_inbound_pages: 0,
+      source_island_pages: 0,
+      excluded_no_inbound_pages: 0,
+      excluded_island_pages: 0,
+      knowledge_link_density: 0.5,
+      knowledge_timeline_coverage: 1,
+      knowledge_brain_score: 78,
+      knowledge_embed_coverage_score: 35,
+      knowledge_link_density_score: 13,
+      knowledge_timeline_coverage_score: 15,
+      knowledge_no_islands_score: 15,
+      knowledge_no_dead_links_score: 0,
+    }), { sourceId: 'source-a' });
+  });
+});
+describeBoth('Engine parity — legacy getHealth canonical scope', () => {
+  let pg: BrainEngine;
+  let lite: PGLiteEngine;
+
+  async function addLink(
+    engine: BrainEngine,
+    from: string,
+    to: string,
+    fromSourceId: string,
+    toSourceId: string,
+  ) {
+    await engine.addLink(
+      from,
+      to,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { fromSourceId, toSourceId },
+    );
+  }
+
+  async function addChunk(
+    engine: BrainEngine,
+    slug: string,
+    sourceId: string,
+    embedded: boolean,
+  ) {
+    await engine.upsertChunks(
+      slug,
+      [{ chunk_index: 0, chunk_text: `${slug} evidence`, chunk_source: 'compiled_truth' }],
+      { sourceId },
+    );
+    if (embedded) {
+      await engine.executeRaw(
+        `UPDATE content_chunks c
+            SET embedded_at = NOW()
+           FROM pages p
+          WHERE p.id = c.page_id AND p.source_id = $1 AND p.slug = $2`,
+        [sourceId, slug],
+      );
+    }
+  }
+
+  async function seedLegacyHealth(engine: BrainEngine) {
+    await engine.executeRaw(
+      `INSERT INTO sources (id, name)
+       VALUES ('alpha', 'alpha'), ('beta', 'beta')
+       ON CONFLICT (id) DO NOTHING`,
+    );
+    for (const [slug, type, sourceId] of [
+      ['people/alpha', 'person', 'alpha'],
+      ['companies/alpha', 'company', 'alpha'],
+      ['notes/alpha', 'note', 'alpha'],
+      ['notes/alpha-2', 'note', 'alpha'],
+      ['people/beta', 'person', 'beta'],
+      ['companies/beta', 'company', 'beta'],
+      ['notes/beta', 'note', 'beta'],
+    ] as const) {
+      await engine.putPage(
+        slug,
+        { type, title: slug, compiled_truth: 'legacy health parity', timeline: '' },
+        { sourceId },
+      );
+    }
+
+    await addChunk(engine, 'people/alpha', 'alpha', true);
+    await addChunk(engine, 'companies/alpha', 'alpha', false);
+    await addChunk(engine, 'people/beta', 'beta', false);
+    await addChunk(engine, 'companies/beta', 'beta', true);
+
+    await addLink(engine, 'people/alpha', 'companies/alpha', 'alpha', 'alpha');
+    await addLink(engine, 'companies/alpha', 'people/alpha', 'alpha', 'alpha');
+    await addLink(engine, 'notes/alpha', 'people/alpha', 'alpha', 'alpha');
+    await addLink(engine, 'notes/alpha', 'companies/alpha', 'alpha', 'alpha');
+    await addLink(engine, 'notes/alpha-2', 'people/alpha', 'alpha', 'alpha');
+    await addLink(engine, 'people/alpha', 'people/beta', 'alpha', 'beta');
+    await addLink(engine, 'people/beta', 'companies/beta', 'beta', 'beta');
+    await addLink(engine, 'companies/beta', 'people/beta', 'beta', 'beta');
+    await addLink(engine, 'notes/beta', 'people/beta', 'beta', 'beta');
+
+    await engine.executeRaw('ALTER TABLE links DROP CONSTRAINT IF EXISTS links_to_page_id_fkey');
+    await engine.executeRaw(
+      `INSERT INTO links (from_page_id, to_page_id)
+       SELECT id, -1 FROM pages WHERE source_id = 'alpha' AND slug = 'people/alpha'`,
+    );
+    await engine.addTimelineEntry(
+      'people/alpha',
+      { date: '2026-01-01', summary: 'alpha timeline' },
+      { sourceId: 'alpha' },
+    );
+    await engine.addTimelineEntry(
+      'people/beta',
+      { date: '2026-01-02', summary: 'beta timeline' },
+      { sourceId: 'beta' },
+    );
+    await engine.executeRaw(`UPDATE pages SET updated_at = NOW() + INTERVAL '1 minute'`);
+  }
+
+  async function expectLegacyHealth(
+    expected: BrainHealth,
+    opts?: { sourceId?: string; sourceIds?: string[] },
+  ) {
+    const [postgres, pglite] = await Promise.all([
+      pg.getHealth(opts),
+      lite.getHealth(opts),
     ]);
-    expect(pgA.live_role_counts).toEqual(liteA.live_role_counts);
-    const pgRows = await pg.searchKeyword('synthetic', { limit: 10 });
-    const liteRows = await lite.searchKeyword('synthetic', { limit: 10 });
-    expect(pgRows.length).toBe(liteRows.length);
+    expect(postgres).toEqual(pglite);
+    expect(postgres).toEqual(expected);
+  }
+
+  beforeAll(async () => {
+    pg = await setupDB();
+    lite = new PGLiteEngine();
+    await lite.connect({});
+    await lite.initSchema();
+  }, 90_000);
+
+  beforeEach(async () => {
+    await pg.executeRaw('TRUNCATE pages CASCADE');
+    await resetPgliteState(lite);
+    await seedLegacyHealth(pg);
+    await seedLegacyHealth(lite);
+  });
+
+  afterAll(async () => {
+    await lite.disconnect();
+    await teardownDB();
+  }, 30_000);
+
+  test('compares complete unscoped, scalar, federated, empty-fallback, and unscoped-empty legacy health outputs', async () => {
+    const unscoped: BrainHealth = {
+      page_count: 7,
+      embed_coverage: 0.5,
+      stale_pages: 0,
+      orphan_pages: 0,
+      missing_embeddings: 2,
+      brain_score: 71,
+      dead_links: 1,
+      link_coverage: 1,
+      timeline_coverage: 0.5,
+      most_connected: [
+        { slug: 'people/alpha', link_count: 6 },
+        { slug: 'people/beta', link_count: 4 },
+        { slug: 'companies/alpha', link_count: 3 },
+        { slug: 'companies/beta', link_count: 2 },
+      ],
+      embed_coverage_score: 18,
+      link_density_score: 25,
+      timeline_coverage_score: 4,
+      no_orphans_score: 15,
+      no_dead_links_score: 9,
+    };
+    const scalar: BrainHealth = {
+      page_count: 4,
+      embed_coverage: 0.5,
+      stale_pages: 0,
+      orphan_pages: 0,
+      missing_embeddings: 1,
+      brain_score: 67,
+      dead_links: 2,
+      link_coverage: 1,
+      timeline_coverage: 0.5,
+      most_connected: [
+        { slug: 'people/alpha', link_count: 4 },
+        { slug: 'companies/alpha', link_count: 3 },
+      ],
+      embed_coverage_score: 18,
+      link_density_score: 25,
+      timeline_coverage_score: 4,
+      no_orphans_score: 15,
+      no_dead_links_score: 5,
+    };
+    const federated: BrainHealth = {
+      page_count: 3,
+      embed_coverage: 0.5,
+      stale_pages: 0,
+      orphan_pages: 0,
+      missing_embeddings: 1,
+      brain_score: 73,
+      dead_links: 0,
+      link_coverage: 1,
+      timeline_coverage: 0.5,
+      most_connected: [
+        { slug: 'people/beta', link_count: 3 },
+        { slug: 'companies/beta', link_count: 2 },
+      ],
+      embed_coverage_score: 18,
+      link_density_score: 25,
+      timeline_coverage_score: 5,
+      no_orphans_score: 15,
+      no_dead_links_score: 10,
+    };
+
+    await expectLegacyHealth(unscoped);
+    await expectLegacyHealth(scalar, { sourceId: 'alpha' });
+    await expectLegacyHealth(federated, {
+      sourceId: 'alpha',
+      sourceIds: ['beta', '', 'beta'],
+    });
+    await expectLegacyHealth(scalar, { sourceId: 'alpha', sourceIds: [] });
+    await expectLegacyHealth(scalar, { sourceId: 'alpha', sourceIds: [''] });
+    await expectLegacyHealth(unscoped, { sourceId: '', sourceIds: [''] });
   });
 });

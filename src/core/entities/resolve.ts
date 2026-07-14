@@ -10,15 +10,16 @@
  * Lives under `src/core/entities/` so signal-detector can reuse it for the
  * Sonnet pass too without circular import through facts/.
  *
- * Prefix-expansion step lives between fuzzy match and slugify fallback.
+ * Bare-name prefix expansion lives before fuzzy match and slugify fallback.
  * Bare first names like "Alice" score too low on pg_trgm (short strings
  * have terrible trigram overlap), so without this step they fall through
  * to slugify("Alice") → "alice", which spawns a phantom `people/alice.md`
  * stub at brain root instead of resolving to the existing
  * `people/alice-example` page. The fix queries `slug LIKE 'people/X-%'`
  * (then `companies/X-%`) when fuzzy fails on a single-word bare name, and
- * uses connection count (links + chunks) as the tiebreaker when multiple
- * candidates match.
+ * resolves a unique exact basename or single candidate; other collisions
+ * fall through to the guarded unprefixed holding path rather than guessing
+ * from connection count.
  */
 
 import type { BrainEngine } from '../engine.ts';
@@ -29,9 +30,11 @@ import type { BrainEngine } from '../engine.ts';
  * Resolution order:
  *   1. If `raw` is already a page slug shape (contains a "/" or matches an
  *      exact pages.slug row in this source), return it untouched.
- *   2. Try fuzzy match against pages.slug + pages.title within the source
- *      (case-insensitive). Pick the highest-trgm-score match if any.
- *   3. Fall back to a deterministic slugify: lowercase-no-spaces with
+ *   2. Resolve a bare name only when prefix expansion finds a unique exact
+ *      basename or a single candidate.
+ *   3. For multi-token input, require a high-specificity fuzzy match against
+ *      pages.slug + pages.title within the source (case-insensitive).
+ *   4. Fall back to a deterministic slugify: lowercase-no-spaces with
  *      hyphen-collapse. NOT prefixed with a directory — caller decides
  *      whether to prefix `people/`, `companies/`, etc.
  *
@@ -54,21 +57,22 @@ export async function resolveEntitySlug(
     if (exact) return exact;
   }
 
-  // 2. Fuzzy match against existing pages within the source. Match either
-  //    on slug fragment or on title.
-  const fuzzy = await tryFuzzyMatch(engine, source_id, trimmed);
-  if (fuzzy) return fuzzy;
-
-  // 3. Prefix-expansion match: when the input looks like a bare first name
+  // 2. Prefix-expansion match: when the input looks like a bare first name
   //    (no slash, no prefix, slugifies to a single short token), try
   //    `people/<token>-%` then `companies/<token>-%`. Short bare names
   //    score terribly on pg_trgm — similarity('alice', 'alice-example')
-  //    is below the 0.4 threshold — so this is the layer that catches
+  //    is below the fuzzy threshold — so this is the layer that catches
   //    `"Alice"` → `people/alice-example` before we phantom-stub a bare
   //    `people/alice.md`.
   if (isBareName(trimmed)) {
-    const expanded = await tryPrefixExpansion(engine, source_id, slugify(trimmed));
+    const expanded = await tryUnambiguousPrefixExpansion(engine, source_id, slugify(trimmed));
     if (expanded) return expanded;
+  } else {
+    // 3. Fuzzy match against existing pages within the source. Bare names
+    //    deliberately skip this arm: a shared first name is not specific
+    //    enough to choose one person by trigram score or popularity.
+    const fuzzy = await tryFuzzyMatch(engine, source_id, trimmed);
+    if (fuzzy) return fuzzy;
   }
 
   // 4. Fallback: deterministic slugify.
@@ -131,12 +135,12 @@ export async function resolveEntitySlugWithSource(
     if (exact) return { slug: exact, source: 'exact_page' };
   }
 
-  const fuzzy = await tryFuzzyMatch(engine, source_id, trimmed);
-  if (fuzzy) return { slug: fuzzy, source: 'fuzzy_match' };
-
   if (isBareName(trimmed)) {
-    const expanded = await tryPrefixExpansion(engine, source_id, slugify(trimmed));
+    const expanded = await tryUnambiguousPrefixExpansion(engine, source_id, slugify(trimmed));
     if (expanded) return { slug: expanded, source: 'fuzzy_match' };
+  } else {
+    const fuzzy = await tryFuzzyMatch(engine, source_id, trimmed);
+    if (fuzzy) return { slug: fuzzy, source: 'fuzzy_match' };
   }
 
   return { slug: slugify(trimmed), source: 'fallback_slugify' };
@@ -183,23 +187,21 @@ export async function resolvePhantomCanonical(
 /**
  * v0.35.5 — standalone candidate query for ambiguity detection (codex #11).
  *
- * `tryPrefixExpansion` returns top-1-per-directory and short-circuits on
- * the first non-empty directory. That's correct for the resolver hot path
- * (we want the most likely match, not all of them) but wrong for the
- * phantom-redirect handler which needs to KNOW whether multiple canonicals
- * could absorb the phantom. This query returns every prefixed page across
- * every configured dir whose slug matches `<dir>/<token>` OR `<dir>/<token>-*`,
- * so the caller can count candidates and refuse to redirect when ambiguous.
+ * This query returns every prefixed page across every configured dir whose
+ * slug matches `<dir>/<token>` OR `<dir>/<token>-*`, so callers can count
+ * candidates and refuse to redirect when ambiguous.
  *
- * Returns rows ordered by `connection_count DESC, slug ASC` (deterministic
- * tiebreaker for test pinning). Cap of 10 — beyond that we treat the input
- * as too generic anyway and the caller skips with audit.
+ * Returns exact `<dir>/<token>` rows first, then all other rows by
+ * `connection_count DESC, slug ASC` (deterministic tiebreaker for test
+ * pinning). The cap of 10 applies after exact rows, which always survive.
  */
-export async function findPrefixCandidates(
+type PrefixCandidate = { slug: string; connection_count: number };
+
+async function queryPrefixCandidates(
   engine: BrainEngine,
   source_id: string,
   token: string,
-): Promise<Array<{ slug: string; connection_count: number }>> {
+): Promise<PrefixCandidate[]> {
   if (!token) return [];
   // Build LIKE pattern set for each configured directory:
   //   people/<token>      (bare child — covers `people/alice` exactly)
@@ -208,36 +210,60 @@ export async function findPrefixCandidates(
   // We deliberately do NOT use `people/<token>%` (no hyphen) because that
   // also matches `people/aliceberg` for token="alice" — a false positive.
   const patterns: string[] = [];
+  const exactSlugs: string[] = [];
   for (const dir of PREFIX_EXPANSION_DIRS) {
-    patterns.push(`${dir}/${token}`);
-    patterns.push(`${dir}/${token}-%`);
+    const exactSlug = `${dir}/${token}`;
+    exactSlugs.push(exactSlug);
+    patterns.push(exactSlug);
+    patterns.push(`${exactSlug}-%`);
   }
-  try {
-    const rows = await engine.executeRaw<{
-      slug: string;
-      connection_count: number;
-    }>(
-      `SELECT p.slug,
-              ((SELECT COUNT(*)::int FROM links WHERE to_page_id = p.id)
-               + (SELECT COUNT(*)::int FROM links WHERE from_page_id = p.id)
-               + (SELECT COUNT(*)::int FROM content_chunks WHERE page_id = p.id))
-                AS connection_count
-       FROM pages p
-       WHERE p.source_id = $1
-         AND p.deleted_at IS NULL
-         AND p.slug LIKE ANY($2::text[])
-       ORDER BY connection_count DESC, p.slug ASC
-       LIMIT 10`,
-      [source_id, patterns],
-    );
-    return rows;
-  } catch {
-    // Defensive: any SQL hiccup returns "no candidates" so the caller's
-    // ambiguity gate doesn't crash the cycle. The downstream
-    // `resolvePhantomCanonical` runs the per-dir tryPrefixExpansion path
-    // separately and will surface its own errors.
-    return [];
-  }
+  return engine.executeRaw<PrefixCandidate>(
+    `SELECT p.slug,
+            ((SELECT COUNT(*)::int FROM links WHERE to_page_id = p.id)
+             + (SELECT COUNT(*)::int FROM links WHERE from_page_id = p.id)
+             + (SELECT COUNT(*)::int FROM content_chunks WHERE page_id = p.id))
+              AS connection_count
+     FROM pages p
+     WHERE p.source_id = $1
+       AND p.deleted_at IS NULL
+       AND p.slug LIKE ANY($2::text[])
+     ORDER BY CASE WHEN p.slug = ANY($3::text[]) THEN 0 ELSE 1 END,
+              connection_count DESC,
+              p.slug ASC
+     LIMIT 10`,
+    [source_id, patterns, exactSlugs],
+  );
+}
+
+/**
+ * Candidate query for phantom cleanup and ambiguity detection.
+ *
+ * SQL failures intentionally propagate. `runPhantomRedirects` catches failures
+ * from `tryRedirectPhantom`, logs the exception, and skips only that phantom.
+ */
+export async function findPrefixCandidates(
+  engine: BrainEngine,
+  source_id: string,
+  token: string,
+): Promise<PrefixCandidate[]> {
+  return queryPrefixCandidates(engine, source_id, token);
+}
+
+async function tryUnambiguousPrefixExpansion(
+  engine: BrainEngine,
+  source_id: string,
+  token: string,
+): Promise<string | null> {
+  // Primary entity resolution must distinguish a query failure from genuine
+  // ambiguity, so it uses the strict query directly.
+  const candidates = await queryPrefixCandidates(engine, source_id, token);
+  // A direct `<dir>/<token>` page identifies the bare input even when
+  // similarly named `<dir>/<token>-*` pages would otherwise be ambiguous.
+  const exactCandidates = candidates.filter(({ slug }) =>
+    PREFIX_EXPANSION_DIRS.some(dir => slug === `${dir}/${token}`),
+  );
+  if (exactCandidates.length === 1) return exactCandidates[0].slug;
+  return candidates.length === 1 ? candidates[0].slug : null;
 }
 
 /**
@@ -359,7 +385,11 @@ async function tryFuzzyMatch(
        LIMIT 3`,
       [source_id, lc, fragment],
     );
-    if (rows.length > 0 && rows[0].score >= 0.4) return rows[0].slug;
+    // 0.4 confidently misattributes names that share only a generic company
+    // token (for example "Beacon Capital" → "Benton Capital"). Keep fuzzy
+    // typo tolerance, but require high-specificity overlap before writing a
+    // fact to an existing entity.
+    if (rows.length > 0 && rows[0].score >= 0.7) return rows[0].slug;
   } catch {
     // pg_trgm functions might not be available on every engine config;
     // fall through to slugify.

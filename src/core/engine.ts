@@ -24,6 +24,30 @@ import type {
 import type { PolicyAwareHealth } from './types.ts';
 import type { CompiledHealthPolicy, HealthPolicyScope } from './schema-pack/health-policy.ts';
 export type PolicyAwareHealthQuery = { scope?: HealthPolicyScope; policy: CompiledHealthPolicy };
+export type NormalizedHealthScope = { sourceIds: string[] };
+
+/**
+ * Canonical health scope precedence: a filtered non-empty federated scope
+ * wins, otherwise use a non-empty scalar scope, otherwise leave health
+ * unscoped. The returned federated form is deterministic for SQL callers.
+ */
+export function normalizeHealthScope(scope?: HealthPolicyScope): NormalizedHealthScope | undefined {
+  const sourceIds = Array.isArray(scope?.sourceIds)
+    ? [
+        ...new Set(
+          scope.sourceIds.filter(
+            (id): id is string => typeof id === 'string' && id.length > 0,
+          ),
+        ),
+      ].sort()
+    : [];
+  if (sourceIds.length > 0) return { sourceIds };
+
+  const sourceId = scope?.sourceId;
+  return typeof sourceId === 'string' && sourceId.length > 0
+    ? { sourceIds: [sourceId] }
+    : undefined;
+}
 
 /**
  * v0.27.1: file row for binary-asset metadata. Mirrors the `files` table
@@ -1862,7 +1886,12 @@ export interface BrainEngine {
 
   // Stats + health
   getStats(): Promise<BrainStats>;
-  getHealth(): Promise<BrainHealth>;
+  /**
+   * Returns legacy health metrics for the requested source scope. A filtered,
+   * non-empty federated `sourceIds` takes precedence over `sourceId`; no scope
+   * preserves the whole-brain legacy result.
+   */
+  getHealth(opts?: HealthPolicyScope): Promise<BrainHealth>;
   getPolicyAwareHealth(query: PolicyAwareHealthQuery): Promise<PolicyAwareHealth>;
 
   // Ingest log

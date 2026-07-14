@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test';
 import {
+  findPrefixCandidates,
   resolveEntitySlug,
   resolveEntitySlugWithSource,
   slugify,
@@ -29,8 +30,8 @@ beforeAll(async () => {
 
   // Seed test pages. Naming pattern:
   //   - alice-example: single-match case (only people/alice-*)
-  //   - bob-example vs bob-rosenstein: multi-match tiebreaker (bob-example wins on connections)
-  //   - charlie-example vs charlie-bankcroft: multi-match tiebreaker (charlie-example wins on connections)
+  //   - bob-example vs bob-rosenstein: ambiguous bare-name collision
+  //   - charlie-example vs charlie-bankcroft: ambiguous bare-name collision
   //   - dave-example: single-match case
   const pages = [
     { slug: 'people/alice-example', title: 'Alice Example', type: 'person' },
@@ -41,6 +42,7 @@ beforeAll(async () => {
     { slug: 'people/dave-example', title: 'Dave Example', type: 'person' },
     { slug: 'companies/stripe', title: 'Stripe', type: 'company' },
     { slug: 'companies/stripe-atlas', title: 'Stripe Atlas', type: 'company' },
+    { slug: 'companies/benton-capital', title: 'Benton Capital', type: 'company' },
   ];
 
   for (const p of pages) {
@@ -113,14 +115,79 @@ describe('resolveEntitySlug — prefix expansion', () => {
     expect(result).toBe('people/alice-example');
   });
 
-  it('resolves "Bob" to people/bob-example (more connections)', async () => {
-    const result = await resolveEntitySlug(engine as unknown as BrainEngine, 'default', 'Bob');
-    expect(result).toBe('people/bob-example');
+  it('prefers an exact canonical basename over its longer prefix matches', async () => {
+    const result = await resolveEntitySlug(engine as unknown as BrainEngine, 'default', 'Stripe');
+    expect(result).toBe('companies/stripe');
   });
 
-  it('resolves "Charlie" to people/charlie-example (more connections)', async () => {
+  it('retains an exact basename ahead of more than ten better-connected suffixed candidates', async () => {
+    const token = 'limitcase';
+    const exactSlug = `companies/${token}`;
+    await engine.putPage(exactSlug, {
+      type: 'company',
+      title: 'Limit Case',
+      compiled_truth: '# Limit Case',
+      frontmatter: { type: 'company', title: 'Limit Case', slug: exactSlug },
+    }, { sourceId: 'default' });
+
+    for (let i = 0; i < 11; i++) {
+      const slug = `people/${token}-${i}`;
+      await engine.putPage(slug, {
+        type: 'person',
+        title: `Limit Case ${i}`,
+        compiled_truth: `# Limit Case ${i}`,
+        frontmatter: { type: 'person', title: `Limit Case ${i}`, slug },
+      }, { sourceId: 'default' });
+      const rows = await engine.executeRaw<{ id: string }>(
+        `SELECT id FROM pages WHERE slug = $1 AND source_id = $2`,
+        [slug, 'default'],
+      );
+      expect(rows).toHaveLength(1);
+      await engine.executeRaw(
+        `INSERT INTO content_chunks (page_id, chunk_index, chunk_text) VALUES ($1, $2, $3)`,
+        [rows[0].id, 0, `Chunk about Limit Case ${i}`],
+      );
+    }
+
+    const candidates = await findPrefixCandidates(engine as unknown as BrainEngine, 'default', token);
+    expect(candidates).toHaveLength(10);
+    expect(candidates[0].slug).toBe(exactSlug);
+    expect(candidates.slice(1).every(
+      candidate => candidate.connection_count > candidates[0].connection_count,
+    )).toBe(true);
+
+    const result = await resolveEntitySlug(engine as unknown as BrainEngine, 'default', 'Limitcase');
+    expect(result).toBe(exactSlug);
+  });
+
+
+  it('retains both cross-directory exact basenames as ambiguity', async () => {
+    const token = 'crossdir';
+    const exactSlugs = [`companies/${token}`, `people/${token}`];
+    for (const slug of exactSlugs) {
+      const type = slug.startsWith('companies/') ? 'company' : 'person';
+      await engine.putPage(slug, {
+        type: type as any,
+        title: `Cross Directory ${type}`,
+        compiled_truth: `# Cross Directory ${type}`,
+        frontmatter: { type, title: `Cross Directory ${type}`, slug },
+      }, { sourceId: 'default' });
+    }
+
+    const candidates = await findPrefixCandidates(engine as unknown as BrainEngine, 'default', token);
+    expect(candidates.map(candidate => candidate.slug)).toEqual(exactSlugs);
+    const result = await resolveEntitySlug(engine as unknown as BrainEngine, 'default', 'Crossdir');
+    expect(result).toBe(token);
+  });
+
+  it('refuses to choose between people sharing the same bare first name', async () => {
+    const result = await resolveEntitySlug(engine as unknown as BrainEngine, 'default', 'Bob');
+    expect(result).toBe('bob');
+  });
+
+  it('does not use connection count to turn bare-name ambiguity into confidence', async () => {
     const result = await resolveEntitySlug(engine as unknown as BrainEngine, 'default', 'Charlie');
-    expect(result).toBe('people/charlie-example');
+    expect(result).toBe('charlie');
   });
 
   it('resolves "Dave" to people/dave-example (single match)', async () => {
@@ -145,14 +212,46 @@ describe('resolveEntitySlug — prefix expansion', () => {
     expect(result).toContain('alice-example');
   });
 
+  it('preserves a high-specificity multi-token typo match', async () => {
+    const result = await resolveEntitySlug(engine as unknown as BrainEngine, 'default', 'Alice Exampl');
+    expect(result).toBe('people/alice-example');
+  });
+
   it('hyphenated input does NOT trigger prefix expansion', async () => {
     const result = await resolveEntitySlug(engine as unknown as BrainEngine, 'default', 'alice-example');
     expect(result).toBe('people/alice-example');
   });
 
+  it('preserves an explicit full company-name match', async () => {
+    const result = await resolveEntitySlug(engine as unknown as BrainEngine, 'default', 'Benton Capital');
+    expect(result).toBe('companies/benton-capital');
+  });
+
+  it('refuses a company match supported mainly by a shared generic token', async () => {
+    const result = await resolveEntitySlug(engine as unknown as BrainEngine, 'default', 'Beacon Capital');
+    expect(result).toBe('beacon-capital');
+  });
+
   it('returns null for empty input', async () => {
     const result = await resolveEntitySlug(engine as unknown as BrainEngine, 'default', '');
     expect(result).toBeNull();
+  });
+});
+
+describe('prefix candidate query failures', () => {
+  const failingEngine = {
+    executeRaw: async () => {
+      throw new Error('prefix lookup failed');
+    },
+  } as unknown as BrainEngine;
+
+  it('propagates prefix query failures from both primary resolvers', async () => {
+    await expect(resolveEntitySlug(failingEngine, 'default', 'Alice')).rejects.toThrow('prefix lookup failed');
+    await expect(resolveEntitySlugWithSource(failingEngine, 'default', 'Alice')).rejects.toThrow('prefix lookup failed');
+  });
+
+  it('propagates phantom-cleanup candidate query failures to the outer redirect boundary', async () => {
+    await expect(findPrefixCandidates(failingEngine, 'default', 'alice')).rejects.toThrow('prefix lookup failed');
   });
 });
 

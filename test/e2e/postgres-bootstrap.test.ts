@@ -1,25 +1,10 @@
 /**
- * E2E test for PostgresEngine forward-reference bootstrap.
+ * E2E coverage for PostgresEngine forward-reference bootstrap.
  *
- * Codex caught that `test/e2e/helpers.ts:74` uses the standalone
- * `db.initSchema()` from `src/core/db.ts`, which only runs SCHEMA_SQL and
- * never calls runMigrations(). A test using that helper would NOT exercise
- * `PostgresEngine.initSchema()`'s reordered path, producing false-positive
- * coverage. This test deliberately bypasses the standard helper and
- * instantiates `PostgresEngine` directly, calling `engine.initSchema()` so
- * the bootstrap → SCHEMA_SQL → runMigrations sequence runs end-to-end.
- *
- * Covers issues #366, #375, #378 — Postgres-side wedges where pre-v0.18
- * brains crashed on `column "source_id" does not exist`.
- *
- * NOTE: snapshot-based historical state simulation is out of scope for this
- * wave (would require maintaining historical schema dumps). The test
- * mutates a fresh-LATEST brain to a pre-v0.18 shape; codex flagged this as
- * approximate. Acceptable here because the bootstrap's contract is narrow:
- * "given a brain that lacks the specific forward-references, initSchema
- * produces a brain at LATEST." The test exercises exactly that contract.
- *
- * Run: DATABASE_URL=postgresql://... bun run test:e2e test/e2e/postgres-bootstrap.test.ts
+ * The shared helper calls standalone `db.initSchema()`, which does not
+ * exercise PostgresEngine's bootstrap → SCHEMA_SQL → migration ordering.
+ * This suite instantiates PostgresEngine directly and reconstructs the
+ * minimum historical schema shape needed to test that path.
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
@@ -82,6 +67,56 @@ describe.skipIf(skip)('PostgresEngine forward-reference bootstrap (E2E)', () => 
     // Verify the default source row was seeded.
     const srcCheck = await conn`SELECT id FROM sources WHERE id = 'default'`;
     expect(srcCheck).toHaveLength(1);
+  });
+  test('PostgresEngine.initSchema upgrades a pre-v121 timeline shape idempotently', async () => {
+    await engine.initSchema();
+    const conn = (engine as any).sql;
+
+    // Simulate the v119 shape before the schema blob's v121 indexes and the
+    // numbered migration can restore the event projection column and FK.
+    await conn.unsafe(`
+      DROP INDEX IF EXISTS idx_timeline_event_dedup;
+      DROP INDEX IF EXISTS idx_timeline_event_page;
+      ALTER TABLE timeline_entries DROP CONSTRAINT IF EXISTS timeline_entries_event_page_id_fkey;
+      ALTER TABLE timeline_entries DROP COLUMN IF EXISTS event_page_id;
+    `);
+    await engine.setConfig('version', '119');
+
+    // The first call must bootstrap the forward-referenced column before the
+    // schema replay; the second must leave the completed v121 shape unchanged.
+    await engine.initSchema();
+    await engine.initSchema();
+
+    expect(await engine.getConfig('version')).toBe(String(LATEST_VERSION));
+
+    const columnCheck = await conn`
+      SELECT column_name FROM information_schema.columns
+      WHERE table_schema = current_schema()
+        AND table_name = 'timeline_entries'
+        AND column_name = 'event_page_id'
+    `;
+    expect(columnCheck).toHaveLength(1);
+
+    const fkCheck = await conn`
+      SELECT conname FROM pg_constraint
+      WHERE conname = 'timeline_entries_event_page_id_fkey'
+        AND contype = 'f'
+        AND conrelid = 'timeline_entries'::regclass
+        AND confrelid = 'pages'::regclass
+    `;
+    expect(fkCheck).toHaveLength(1);
+
+    const indexCheck = await conn`
+      SELECT indexname FROM pg_indexes
+      WHERE schemaname = current_schema()
+        AND tablename = 'timeline_entries'
+        AND indexname IN ('idx_timeline_event_dedup', 'idx_timeline_event_page')
+      ORDER BY indexname
+    `;
+    expect(indexCheck.map((row: { indexname: string }) => row.indexname)).toEqual([
+      'idx_timeline_event_dedup',
+      'idx_timeline_event_page',
+    ]);
   });
 
   test('PostgresEngine.initSchema is idempotent on a brain already at LATEST', async () => {

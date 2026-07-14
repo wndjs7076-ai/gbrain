@@ -5,6 +5,7 @@
 
 import { lstatSync, realpathSync } from 'fs';
 import { resolve, relative, sep } from 'path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrainEngine } from './engine.ts';
 import { clampSearchLimit } from './engine.ts';
 import type { GBrainConfig } from './config.ts';
@@ -46,6 +47,7 @@ import {
   LIST_SKILLS_DESCRIPTION,
   GET_SKILL_DESCRIPTION,
 } from './operations-descriptions.ts';
+import type { ThinkLLMClient } from './think/index.ts';
 
 // --- Types ---
 
@@ -424,6 +426,19 @@ export function sourceScopeOpts(ctx: OperationContext): { sourceId?: string; sou
   if (allowed && allowed.length > 0) return { sourceIds: allowed };
   if (ctx.sourceId) return { sourceId: ctx.sourceId };
   return {};
+}
+
+/** Map the operation-layer scope names onto runThink's public options. */
+export function thinkSourceScopeOpts(ctx: OperationContext): {
+  sourceId?: string;
+  allowedSources?: string[];
+} {
+  const scope = sourceScopeOpts(ctx);
+  return scope.sourceIds !== undefined
+    ? { allowedSources: scope.sourceIds }
+    : scope.sourceId !== undefined
+      ? { sourceId: scope.sourceId }
+      : {};
 }
 
 /**
@@ -1818,6 +1833,37 @@ const takes_calibration: Operation = {
   cliHints: { name: 'takes-calibration' },
 };
 
+interface ThinkOperationTestDeps {
+  client: ThinkLLMClient;
+  embedQuestion: (question: string) => Promise<Float32Array>;
+}
+
+const __thinkOperationTestDeps = new AsyncLocalStorage<ThinkOperationTestDeps>();
+
+/**
+ * Test-only injection for exercising the public think operation without a
+ * provider. It is intentionally outside the operation schema: transports
+ * cannot supply it. The operation validates the fixed 1536-dimension vector
+ * and disables trajectory only within the callback's async context. Calls
+ * outside that context retain production defaults without a setter/reset lifecycle.
+ */
+export function __withThinkOperationDepsForTests<T>(
+  deps: ThinkOperationTestDeps,
+  callback: () => Promise<T>,
+): Promise<T> {
+  return __thinkOperationTestDeps.run(deps, callback);
+}
+
+async function embedThinkTestQuestion(
+  deps: ThinkOperationTestDeps,
+  question: string,
+): Promise<Float32Array> {
+  const embedding = await deps.embedQuestion(question);
+  if (!(embedding instanceof Float32Array) || embedding.length !== 1536) {
+    throw new Error('think operation test embedding must be a 1536-dimension Float32Array');
+  }
+  return embedding;
+}
 const think: Operation = {
   name: 'think',
   description: 'Multi-hop synthesis across pages + takes + graph. Pulls relevant evidence and produces a cited answer with conflict + gap analysis.',
@@ -1843,7 +1889,8 @@ const think: Operation = {
     // present) OR the scalar; we pass both through to runThink which
     // forwards to findTrajectory. CLI callers don't go through this op
     // and get default scope + remote=false from runThink's CLI path.
-    const scope = sourceScopeOpts(ctx);
+    const thinkScope = thinkSourceScopeOpts(ctx);
+    const testDeps = __thinkOperationTestDeps.getStore();
     const { runThink, persistSynthesis } = await import('./think/index.ts');
     const result = await runThink(ctx.engine, {
       question: String(p.question),
@@ -1860,9 +1907,13 @@ const think: Operation = {
       since: p.since ? String(p.since) : undefined,
       until: p.until ? String(p.until) : undefined,
       takesHoldersAllowList: ctx.takesHoldersAllowList,
-      ...(scope.sourceId !== undefined ? { sourceId: scope.sourceId } : {}),
-      ...(scope.sourceIds !== undefined ? { allowedSources: scope.sourceIds } : {}),
+      ...thinkScope,
       remote: ctx.remote === true,
+      ...(testDeps ? {
+        client: testDeps.client,
+        embedQuestion: (question: string) => embedThinkTestQuestion(testDeps, question),
+        withTrajectory: false,
+      } : {}),
     });
 
     // Persist if --save was passed locally
@@ -2197,11 +2248,12 @@ const get_health: Operation = {
   params: {},
   handler: async (ctx) => {
     const { getPolicyAwareHealth } = await import('./health-policy-service.ts');
-    const legacy = await ctx.engine.getHealth();
+    const scope = sourceScopeOpts(ctx);
+    const legacy = await ctx.engine.getHealth(scope);
     const policy = await getPolicyAwareHealth(ctx.engine, {
       cfg: loadConfig(),
       remote: ctx.remote,
-      scope: sourceScopeOpts(ctx),
+      scope,
     });
     return { ...legacy, ...policy };
   },
