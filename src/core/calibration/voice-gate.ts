@@ -159,7 +159,7 @@ export async function defaultJudge(input: {
     .replace('{CANDIDATE}', input.candidate);
   const result = await gatewayChat({
     messages: [{ role: 'user', content: prompt }],
-    model: 'claude-haiku-4-5',
+    model: 'anthropic:claude-haiku-4-5-20251001',
     maxTokens: 100,
   });
   return parseJudgeOutput(result.text);

@@ -19,6 +19,7 @@
 import { describe, test, expect } from 'bun:test';
 import {
   gateVoice,
+  defaultJudge,
   parseJudgeOutput,
   DEFAULT_RUBRICS,
   type VoiceGateJudge,
@@ -33,11 +34,41 @@ import {
   morningPulseTemplate,
   type PatternStatementSlots,
 } from '../src/core/calibration/templates.ts';
+import {
+  __setChatTransportForTests,
+  type ChatOpts,
+} from '../src/core/ai/gateway.ts';
 
 const passJudge: VoiceGateJudge = async () => ({ verdict: 'conversational', reason: 'reads natural' });
 const rejectJudge: VoiceGateJudge = async () => ({ verdict: 'academic', reason: 'too clinical' });
 
 const defaultSlots: PatternStatementSlots = { domain: 'macro tech', nRight: 2, nWrong: 5, direction: 'over-confident' };
+test('defaultJudge uses the canonical provider-qualified Haiku model', async () => {
+  let capturedModel: string | undefined;
+  __setChatTransportForTests(async (opts: ChatOpts) => {
+    capturedModel = opts.model;
+    return {
+      text: '{"verdict":"conversational","reason":"natural"}',
+      blocks: [],
+      stopReason: 'end',
+      model: opts.model ?? '',
+      providerId: 'anthropic',
+      usage: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0 },
+    };
+  });
+
+  try {
+    await defaultJudge({
+      candidate: 'You got 2 of 7 right.',
+      mode: 'pattern_statement',
+      rubric: DEFAULT_RUBRICS.pattern_statement,
+    });
+  } finally {
+    __setChatTransportForTests(null);
+  }
+
+  expect(capturedModel).toBe('anthropic:claude-haiku-4-5-20251001');
+});
 
 // ─── parseJudgeOutput ───────────────────────────────────────────────
 
