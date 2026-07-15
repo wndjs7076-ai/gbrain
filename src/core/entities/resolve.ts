@@ -266,6 +266,15 @@ async function tryUnambiguousPrefixExpansion(
   return candidates.length === 1 ? candidates[0].slug : null;
 }
 
+async function tryUnambiguousPrefixExpansion(
+  engine: BrainEngine,
+  source_id: string,
+  token: string,
+): Promise<string | null> {
+  const candidates = await findPrefixCandidates(engine, source_id, token);
+  return candidates.length === 1 ? candidates[0].slug : null;
+}
+
 /**
  * Look up pages whose slug starts with `<dir>/<token>-` for each known
  * entity directory. When multiple candidates match within a directory,

@@ -184,7 +184,6 @@ describe('resolveEntitySlug — prefix expansion', () => {
     const result = await resolveEntitySlug(engine as unknown as BrainEngine, 'default', 'Bob');
     expect(result).toBe('bob');
   });
-
   it('does not use connection count to turn bare-name ambiguity into confidence', async () => {
     const result = await resolveEntitySlug(engine as unknown as BrainEngine, 'default', 'Charlie');
     expect(result).toBe('charlie');
