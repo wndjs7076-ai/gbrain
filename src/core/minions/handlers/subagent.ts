@@ -47,11 +47,12 @@ import {
   logSubagentSubmission,
   logSubagentHeartbeat,
 } from './subagent-audit.ts';
-import { resolveModel, isAnthropicProvider, TIER_DEFAULTS } from '../../model-config.ts';
+import { resolveSubagentModel } from '../../model-config.ts';
 import { buildSystemPrompt, DEFAULT_SUBAGENT_SYSTEM } from '../system-prompt.ts';
 import { toolLoop as gatewayToolLoop } from '../../ai/gateway.ts';
 import type { ChatToolDef, ChatMessage, ChatBlock, ChatResult, ToolHandler } from '../../ai/gateway.ts';
-import { classifyCapabilities } from '../../ai/capabilities.ts';
+import { classifyCapabilities, evaluateSubagentAdmission } from '../../ai/capabilities.ts';
+import { splitProviderModelId } from '../../model-id.ts';
 import { randomUUIDv7 } from 'bun';
 
 // ── Defaults ────────────────────────────────────────────────
@@ -160,13 +161,8 @@ interface PersistedToolExec {
  */
 export function makeSubagentHandler(deps: SubagentDeps) {
   const engine = deps.engine;
-  // sdk.messages IS the MessagesClient-shaped object. The v0.16.0 bug was
-  // casting new Anthropic() (top level) to MessagesClient, but .create()
-  // lives at sdk.messages.create. Assigning sdk.messages directly gets the
-  // right object; JS method-call semantics preserve `this` at the call
-  // site (subagent.ts invokes client.create(...) with client === sdk.messages).
   const makeAnthropic = deps.makeAnthropic ?? (() => new Anthropic());
-  const client: MessagesClient = deps.client ?? makeAnthropic().messages;
+  const injectedClient = deps.client;
   const config = deps.config ?? loadConfig() ?? ({ engine: 'postgres' } as GBrainConfig);
   const rateLeaseKey = deps.rateLeaseKey ?? DEFAULT_RATE_KEY;
   const maxConcurrent = deps.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
@@ -178,39 +174,21 @@ export function makeSubagentHandler(deps: SubagentDeps) {
       throw new Error('subagent job data.prompt is required (string)');
     }
 
-    // v0.38 (S1.5 + S1.7) — capability-based gate replaces the v0.31.12
-    // Anthropic-only check. The handler now routes between two paths:
-    //   1. Gateway path (gateway.toolLoop, provider-agnostic) — opt in via
-    //      `gbrain config set agent.use_gateway_loop true`
-    //   2. Legacy Anthropic-direct path (existing code below)
-    // Default is the legacy path so v0.38 patch releases ship the same
-    // behavior as v0.37. Users dogfood the gateway path by flipping the flag.
-    //
-    // Refuse-at-handler-entry when the model literally lacks tool calling
-    // OR is from an unknown provider. The queue.ts gate already catches this
-    // for queue-submitted jobs; the check here covers direct `gbrain agent run`
-    // invocations and any code path that bypasses the queue's capability check.
-    if (data.model) {
-      const verdict = classifyCapabilities(data.model);
-      if (verdict === 'unusable:no_tools') {
-        throw new Error(
-          `subagent job rejected: data.model "${data.model}" lacks native tool calling. ` +
-          `The subagent loop dispatches brain ops via tool calls — without tool support the loop has no way to run.`,
-        );
-      }
-      if (verdict === 'unknown') {
-        throw new Error(
-          `subagent job rejected: data.model "${data.model}" references an unknown provider. ` +
-          `Use format provider:model where provider matches a recipe in src/core/ai/recipes/.`,
-        );
-      }
+    // Resolve and validate one model contract for direct invocations as well as
+    // queue jobs. Queue jobs already carry the canonical resolved model.
+    const model = typeof data.model === 'string' && data.model.trim()
+      ? data.model.trim()
+      : (await resolveSubagentModel(engine)).model;
+    const gatewayLoopValue = await engine.getConfig('agent.use_gateway_loop').catch(() => null);
+    const admission = evaluateSubagentAdmission(model, gatewayLoopValue);
+    if (!admission.accepted) {
+      throw new Error(
+        `subagent job rejected: data.model "${model}" ${admission.reason}. ` +
+        (admission.reason?.includes('gateway_loop')
+          ? 'Enable it with `gbrain config set agent.use_gateway_loop true` or use an Anthropic model.'
+          : 'Use a recipe-declared model with native tool calling and subagent-loop support.'),
+      );
     }
-    const model = data.model
-      ?? await resolveModel(engine, {
-        tier: 'subagent',
-        configKey: 'models.subagent',
-        fallback: TIER_DEFAULTS.subagent,
-      });
     const maxTurns = data.max_turns ?? DEFAULT_MAX_TURNS;
     // v0.41 Approach C: systemPrompt is now built AFTER toolDefs (a few
     // lines below) so the renderer can splice a tool-usage preamble
@@ -222,17 +200,6 @@ export function makeSubagentHandler(deps: SubagentDeps) {
     // route ALL subagent jobs through gateway.toolLoop() (works for every
     // provider in src/core/ai/recipes/). When OFF, route through the legacy
     // Anthropic-direct path AND refuse non-Anthropic models loudly.
-    const useGatewayLoopRaw = await engine.getConfig('agent.use_gateway_loop').catch(() => null);
-    const useGatewayLoop = typeof useGatewayLoopRaw === 'string' &&
-      (useGatewayLoopRaw === 'true' || useGatewayLoopRaw === '1');
-    if (!useGatewayLoop && !isAnthropicProvider(model)) {
-      throw new Error(
-        `subagent job: resolved model "${model}" is non-Anthropic but agent.use_gateway_loop is not enabled. ` +
-        `Enable the gateway-native loop to run on this provider: ` +
-        `\`gbrain config set agent.use_gateway_loop true\`. ` +
-        `Or use an Anthropic model (e.g. anthropic:claude-sonnet-4-6).`,
-      );
-    }
 
     // Build the tool registry bound to THIS job as the owning subagent.
     // brain_id (per-call brain override; children inherit parent's unless
@@ -268,7 +235,7 @@ export function makeSubagentHandler(deps: SubagentDeps) {
     });
 
     // v0.38 S1.5 — gateway path. Route here when the feature flag is on.
-    if (useGatewayLoop) {
+    if (admission.route === 'gateway') {
       return await runSubagentViaGateway({
         engine,
         ctx,
@@ -279,6 +246,10 @@ export function makeSubagentHandler(deps: SubagentDeps) {
         maxTurns,
       });
     }
+
+    // Only the legacy Anthropic route needs this SDK. Gateway-native workers
+    // can register and execute without Anthropic credentials.
+    const client: MessagesClient = injectedClient ?? makeAnthropic().messages;
 
     // ── Load prior state (replay) ───────────────────────────
     const priorMessages = await loadPriorMessages(engine, ctx.id);
@@ -935,8 +906,11 @@ async function runSubagentViaGateway(args: GatewayRunArgs): Promise<SubagentResu
 }
 
 function recipeIdFromModel(modelString: string): string {
-  const idx = modelString.indexOf(':');
-  return idx > 0 ? modelString.slice(0, idx) : 'anthropic';
+  const { provider } = splitProviderModelId(modelString);
+  if (!provider?.trim()) {
+    throw new Error(`subagent model "${modelString}" is missing a provider identity`);
+  }
+  return provider.trim().toLowerCase();
 }
 
 /**
@@ -957,8 +931,8 @@ function recipeIdFromModel(modelString: string): string {
  * because those readers want the provider info.
  */
 export function stripProviderPrefix(modelString: string): string {
-  const idx = modelString.indexOf(':');
-  return idx > 0 ? modelString.slice(idx + 1) : modelString;
+  const { provider, model } = splitProviderModelId(modelString);
+  return provider?.trim() ? model : modelString;
 }
 
 /**

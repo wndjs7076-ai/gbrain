@@ -21,12 +21,23 @@
  * decisions don't depend on it.
  */
 
-import { resolveRecipe } from './model-resolver.ts';
+import { assertTouchpoint, resolveRecipe } from './model-resolver.ts';
+import { splitProviderModelId } from '../model-id.ts';
 import { AIConfigError } from './errors.ts';
+
+/**
+ * Strict enablement parser for subagent-loop contracts. Only true, "true",
+ * and "1" enable a loop; all other values deliberately fail closed.
+ */
+export function isSubagentLoopEnabled(value: unknown): boolean {
+  return value === true || value === 'true' || value === '1';
+}
 
 export interface ProviderCapabilities {
   /** Provider returns native function/tool calling. Required for the subagent loop. */
   supportsToolCalling: boolean;
+  /** Provider is explicitly safe for crash-resumable subagent loops. */
+  supportsSubagentLoop: boolean;
 
   /**
    * Anthropic-style ephemeral prompt cache markers honored. When false, the
@@ -80,16 +91,14 @@ export function getProviderCapabilities(modelString: string): ProviderCapabiliti
       `Known providers with chat: openai, anthropic, google, openrouter, litellm-proxy, deepseek, groq, together, azure-openai, dashscope, minimax, zhipu, ollama, llama-server. Pick one for models.tier.subagent.`,
     );
   }
+  assertTouchpoint(recipe, 'chat', parsed.modelId);
 
-  // For native providers, the model must be in the recipe's allow-list. For
-  // openai-compatible recipes (litellm, ollama, llama-server), arbitrary model
-  // ids are accepted because the gateway behind the proxy decides what's real.
-  // We don't error here — `assertTouchpoint` already enforces this at gateway
-  // boundary; this function returns capabilities for whatever the user asked
-  // for, on the assumption it'll be validated elsewhere.
+  // Native recipe models are validated above. Proxy recipes retain arbitrary
+  // model IDs because their configured upstream gateway owns that allow-list.
 
   return {
     supportsToolCalling: chat.supports_tools === true,
+    supportsSubagentLoop: isSubagentLoopEnabled(chat.supports_subagent_loop),
     supportsPromptCaching: chat.supports_prompt_cache === true,
     // No recipe exposes parallel-tools-specifically yet; gate on supports_tools.
     // Subsequent waves can split this into its own recipe field if a provider
@@ -109,7 +118,7 @@ export function getProviderCapabilities(modelString: string): ProviderCapabiliti
 }
 
 /**
- * Tier-1 gate consumed by `enforceSubagentCapable()` in src/core/model-config.ts
+ * Shared capability gate consumed by queue, handler, and doctor admission
  * (D6 + D7). Returns:
  *
  *   - `'ok'` — provider has tool-calling, prompt caching, and parallel tools.
@@ -121,6 +130,8 @@ export function getProviderCapabilities(modelString: string): ProviderCapabiliti
  *     loop will dispatch serially. Info-log; no warn.
  *   - `'unusable:no_tools'` — provider lacks tool calling entirely. Refuse at
  *     submit; the loop has no way to execute brain ops.
+ *   - `'unusable:no_subagent_loop'` — provider is not explicitly certified
+ *     for crash-resumable subagent loops. Refuse at submit and dispatch.
  *   - `'unknown'` — the provider/model isn't in any recipe. Refuse at submit
  *     (defensive: don't spend money on an unrecognized provider).
  *
@@ -132,6 +143,7 @@ export type CapabilityVerdict =
   | 'degraded:no_caching'
   | 'degraded:no_parallel'
   | 'unusable:no_tools'
+  | 'unusable:no_subagent_loop'
   | 'unknown';
 
 export function classifyCapabilities(modelString: string): CapabilityVerdict {
@@ -142,7 +154,52 @@ export function classifyCapabilities(modelString: string): CapabilityVerdict {
     return 'unknown';
   }
   if (!caps.supportsToolCalling) return 'unusable:no_tools';
+  if (!caps.supportsSubagentLoop) return 'unusable:no_subagent_loop';
   if (!caps.supportsPromptCaching) return 'degraded:no_caching';
   if (!caps.supportsParallelTools) return 'degraded:no_parallel';
   return 'ok';
+}
+/**
+ * Shared admission decision for every subagent entry point. A legacy loop may
+ * run only Anthropic models; gateway enablement is intentionally parsed by the
+ * exact fail-closed sentinel above.
+ */
+export interface SubagentAdmission {
+  model: string;
+  verdict: CapabilityVerdict;
+  gatewayLoopEnabled: boolean;
+  route: 'gateway' | 'legacy';
+  accepted: boolean;
+  reason: string | null;
+}
+
+export function evaluateSubagentAdmission(model: string, gatewayLoopValue: unknown): SubagentAdmission {
+  const verdict = classifyCapabilities(model);
+  const gatewayLoopEnabled = isSubagentLoopEnabled(gatewayLoopValue);
+  const { provider } = splitProviderModelId(model);
+  const isAnthropic = provider?.trim().toLowerCase() === 'anthropic';
+
+  if (verdict === 'unusable:no_tools') {
+    return { model, verdict, gatewayLoopEnabled, route: gatewayLoopEnabled ? 'gateway' : 'legacy', accepted: false, reason: 'lacks native tool calling' };
+  }
+  if (verdict === 'unusable:no_subagent_loop') {
+    return { model, verdict, gatewayLoopEnabled, route: gatewayLoopEnabled ? 'gateway' : 'legacy', accepted: false, reason: 'is not certified for the crash-resumable subagent loop' };
+  }
+  if (verdict === 'unknown') {
+    return { model, verdict, gatewayLoopEnabled, route: gatewayLoopEnabled ? 'gateway' : 'legacy', accepted: false, reason: 'references an unknown provider or model' };
+  }
+  if (!gatewayLoopEnabled && !isAnthropic) {
+    return {
+      model, verdict, gatewayLoopEnabled, route: 'legacy', accepted: false,
+      reason: 'is non-Anthropic but agent.use_gateway_loop is not enabled',
+    };
+  }
+  return {
+    model,
+    verdict,
+    gatewayLoopEnabled,
+    route: gatewayLoopEnabled ? 'gateway' : 'legacy',
+    accepted: true,
+    reason: null,
+  };
 }

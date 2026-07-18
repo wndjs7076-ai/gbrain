@@ -132,15 +132,15 @@ const PROVIDER_MATRIX: ProviderShape[] = [
     },
   },
   {
-    providerId: 'openrouter',
-    modelId: 'openrouter:anthropic/claude-sonnet-4-6',
+    providerId: 'codex',
+    modelId: 'codex:gpt-5.6-sol',
     finalResponse: {
-      text: 'openrouter resumed: proxied claude response',
-      blocks: [{ type: 'text', text: 'openrouter resumed: proxied claude response' }] as ChatBlock[],
+      text: 'codex resumed: local shim response',
+      blocks: [{ type: 'text', text: 'codex resumed: local shim response' }] as ChatBlock[],
       stopReason: 'end',
       usage: { input_tokens: 50, output_tokens: 7, cache_read_tokens: 0, cache_creation_tokens: 0 },
-      model: 'openrouter:anthropic/claude-sonnet-4-6',
-      providerId: 'openrouter',
+      model: 'codex:gpt-5.6-sol',
+      providerId: 'codex',
     },
   },
   {

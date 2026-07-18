@@ -94,6 +94,55 @@ describe('MinionQueue: CRUD', () => {
     expect(j1.id).not.toBe(j2.id);
   });
 });
+describe('MinionQueue: subagent capability admission', () => {
+  test('rejects an explicit strict-false subagent model before inserting', async () => {
+    const { codex } = await import('../src/core/ai/recipes/codex.ts');
+    const chat = codex.touchpoints.chat!;
+    const original = chat.supports_subagent_loop;
+    chat.supports_subagent_loop = false;
+    try {
+      await expect(queue.add('subagent', { model: 'codex:gpt-5.6-sol' }, undefined, { allowProtectedSubmit: true })).rejects.toThrow(
+        /not certified for the crash-resumable subagent loop/,
+      );
+      const rows = await engine.executeRaw<{ count: string }>(
+        'SELECT count(*)::text AS count FROM minion_jobs',
+      );
+      expect(rows[0].count).toBe('0');
+    } finally {
+      chat.supports_subagent_loop = original;
+    }
+  });
+
+  test('resolves the configured chain and rejects strict-false models before inserting', async () => {
+    const { codex } = await import('../src/core/ai/recipes/codex.ts');
+    const chat = codex.touchpoints.chat!;
+    const original = chat.supports_subagent_loop;
+    chat.supports_subagent_loop = false;
+    await engine.setConfig('models.subagent', 'codex:gpt-5.6-sol');
+    try {
+      await expect(queue.add('subagent', { prompt: 'test' }, undefined, { allowProtectedSubmit: true })).rejects.toThrow(
+        /data\.model "codex:gpt-5\.6-sol".*not certified/,
+      );
+      const rows = await engine.executeRaw<{ count: string }>(
+        'SELECT count(*)::text AS count FROM minion_jobs',
+      );
+      expect(rows[0].count).toBe('0');
+    } finally {
+      chat.supports_subagent_loop = original;
+      await engine.setConfig('models.subagent', '');
+    }
+  });
+
+  test('admits the certified Codex subagent model', async () => {
+    await engine.setConfig('agent.use_gateway_loop', 'true');
+    try {
+      const job = await queue.add('subagent', { model: 'codex:gpt-5.6-sol' }, undefined, { allowProtectedSubmit: true });
+      expect(job.data).toMatchObject({ model: 'codex:gpt-5.6-sol' });
+    } finally {
+      await engine.setConfig('agent.use_gateway_loop', '');
+    }
+  });
+});
 
 // --- State Machine (6 tests) ---
 

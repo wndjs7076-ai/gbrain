@@ -25,6 +25,7 @@ import {
   logBatchRetry as auditLogBatchRetry,
   logBatchExhausted as auditLogBatchExhausted,
 } from '../audit/batch-retry-audit.ts';
+import { resolveSubagentModel } from '../model-config.ts';
 
 /** Options for opting into protected-job-name submission. Passed as a separate
  *  4th arg to `MinionQueue.add()` (NOT folded into `opts`) so user-spread
@@ -93,37 +94,10 @@ export class MinionQueue {
         `(pass {allowProtectedSubmit: true} as the 4th arg to MinionQueue.add)`,
       );
     }
-    // v0.38 (S1.7 + D6) — capability-based gate replaces the v0.31.12 Anthropic
-    // pin. The subagent loop now routes through `gateway.toolLoop()` so any
-    // provider with native tool calling works. Only refuse-at-submit when
-    // the requested model literally cannot run a tool loop. The handler
-    // (`subagent.ts`) does a defense-in-depth check at dispatch time too.
-    if (jobName === 'subagent' && data && typeof data === 'object') {
-      const submittedModel = (data as { model?: unknown }).model;
-      if (typeof submittedModel === 'string' && submittedModel.length > 0) {
-        const { classifyCapabilities } = await import('../ai/capabilities.ts');
-        const verdict = classifyCapabilities(submittedModel);
-        if (verdict === 'unusable:no_tools') {
-          throw new Error(
-            `subagent job rejected: data.model "${submittedModel}" lacks native tool calling. ` +
-            `The subagent loop dispatches brain ops via tool calls — without tool support the loop has no way to run. ` +
-            `Pick a provider that supports tools (anthropic, openai, google, openrouter, litellm-proxy, deepseek, groq, together, azure-openai).`,
-          );
-        }
-        if (verdict === 'unknown') {
-          throw new Error(
-            `subagent job rejected: data.model "${submittedModel}" references an unknown provider. ` +
-            `Use format provider:model where provider matches a recipe in src/core/ai/recipes/. ` +
-            `Known providers: anthropic, openai, google, openrouter, litellm-proxy, ollama, llama-server, ` +
-            `together, azure-openai, deepseek, groq, dashscope, minimax, zhipu, voyage, zeroentropyai.`,
-          );
-        }
-        // 'degraded:no_caching' and 'degraded:no_parallel' pass through — the
-        // gateway prints a once-per-(source, model) cost warning at first
-        // dispatch. 'ok' passes through silently.
-      }
-    }
+    // Schema and idempotency are checked before mutable model configuration so
+    // retries return their original row after configuration drift.
     await this.ensureSchema();
+    let jobData = data;
 
     const childStatus: MinionJobStatus = opts?.delay ? 'delayed' : 'waiting';
     const delayUntil = opts?.delay ? new Date(Date.now() + opts.delay) : null;
@@ -139,6 +113,29 @@ export class MinionQueue {
           [opts.idempotency_key]
         );
         if (existing.length > 0) return rowToMinionJob(existing[0]);
+      }
+
+      // Fresh subagent jobs are admitted before backpressure, parent mutation,
+      // or insertion. The resolved model is persisted with the approved job.
+      if (jobName === 'subagent') {
+        const submittedModel = data && typeof data === 'object'
+          ? (data as { model?: unknown }).model
+          : undefined;
+        const model = typeof submittedModel === 'string' && submittedModel.trim()
+          ? submittedModel.trim()
+          : (await resolveSubagentModel(tx as unknown as BrainEngine)).model;
+        const gatewayLoopValue = await tx.getConfig('agent.use_gateway_loop').catch(() => null);
+        const { evaluateSubagentAdmission } = await import('../ai/capabilities.ts');
+        const admission = evaluateSubagentAdmission(model, gatewayLoopValue);
+        if (!admission.accepted) {
+          throw new Error(
+            `subagent job rejected: data.model "${model}" ${admission.reason}. ` +
+            (admission.reason?.includes('gateway_loop')
+              ? 'Enable it with `gbrain config set agent.use_gateway_loop true` or use an Anthropic model.'
+              : 'Use a recipe-declared model with native tool calling and subagent-loop support.'),
+          );
+        }
+        jobData = { ...(data ?? {}), model };
       }
 
       // 1b. Submission-time backpressure for high-frequency named jobs.
@@ -269,7 +266,7 @@ export class MinionQueue {
         opts?.queue ?? 'default',
         childStatus,
         opts?.priority ?? 0,
-        data ?? {},
+        jobData ?? {},
         opts?.max_attempts ?? 3,
         opts?.backoff_type ?? 'exponential',
         opts?.backoff_delay ?? 1000,

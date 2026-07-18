@@ -13,6 +13,15 @@ import { loadConfig, isThinClient } from '../core/config.ts';
 import { callRemoteTool, unpackToolResult } from '../core/mcp-client.ts';
 import { parseNiceValue, applyNiceness, getEffectiveNiceness, formatNice } from '../core/minions/niceness.ts';
 
+export interface JobsRuntime {
+  emitActorEntryEvidence?: (role: 'minion-worker') => string;
+}
+/** Emit only after the worker is fully admitted and registered. */
+export function emitAdmittedMinionWorkerActor(runtime: JobsRuntime): void {
+  runtime.emitActorEntryEvidence?.('minion-worker');
+}
+
+
 function parseFlag(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
   return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
@@ -132,7 +141,11 @@ function formatJobDetail(job: MinionJob): string {
   return lines.join('\n');
 }
 
-export async function runJobs(engine: BrainEngine, args: string[]): Promise<void> {
+export async function runJobs(
+  engine: BrainEngine,
+  args: string[],
+  runtime: JobsRuntime = {},
+): Promise<void> {
   const sub = args[0];
 
   if (!sub || sub === '--help' || sub === '-h') {
@@ -964,6 +977,7 @@ HANDLER TYPES (built in)
       });
       process.on('exit', () => unregisterWorker());
 
+      emitAdmittedMinionWorkerActor(runtime);
       try {
         await worker.start();
       } finally {

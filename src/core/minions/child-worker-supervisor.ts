@@ -76,6 +76,8 @@ export interface ChildWorkerSupervisorOpts {
   args: string[];
   /** Child env. Defaults to a clone of process.env. */
   env?: NodeJS.ProcessEnv;
+  /** Nonsecret actor correlation id propagated to every managed worker child. */
+  correlationId?: string;
   /**
    * Soft crash budget. issue #1994 (#2227 tail): crossing this NO LONGER
    * permanently gives up. Instead the supervisor enters DEGRADED mode — it
@@ -147,6 +149,8 @@ export interface ChildWorkerSupervisorOpts {
 
   /** Test seed for the clean-restart window. Defaults to Date.now. @internal */
   _now?: () => number;
+  /** Test-only tini path override. Uses normal detection when omitted. @internal */
+  _tiniPath?: string;
 }
 
 /** issue #1994: how many multiples of the soft crash budget before the hard
@@ -164,6 +168,7 @@ const DEFAULTS = {
   watchdogLoopWindowMs: 10 * 60 * 1000,
   watchdogBackoffMs: 30_000,
 } as const;
+const ACTOR_CORRELATION_ID_PATTERN = /^[a-f0-9-]{36}$/i;
 
 export class ChildWorkerSupervisor {
   private readonly opts: ChildWorkerSupervisorOpts;
@@ -186,7 +191,7 @@ export class ChildWorkerSupervisor {
 
   constructor(opts: ChildWorkerSupervisorOpts) {
     this.opts = opts;
-    this.tiniPath = detectTini();
+    this.tiniPath = opts._tiniPath ?? detectTini();
   }
 
   /** Read-only state surfaces for the composing class's health checks. */
@@ -368,7 +373,10 @@ export class ChildWorkerSupervisor {
         return;
       }
 
-      const env = this.opts.env ?? { ...process.env };
+      const env = { ...(this.opts.env ?? process.env) };
+      if (this.opts.correlationId && ACTOR_CORRELATION_ID_PATTERN.test(this.opts.correlationId)) {
+        env.GBRAIN_ACTOR_CORRELATION_ID = this.opts.correlationId;
+      }
       this._lastStartTime = this.now();
 
       const { cmd: spawnCmd, args: spawnArgs } = buildSpawnInvocation(

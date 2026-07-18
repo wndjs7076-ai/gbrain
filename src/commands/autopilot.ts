@@ -38,6 +38,18 @@ import { logSelfUpgrade } from '../core/audit/self-upgrade-audit.ts';
 import { detectInstallMethod } from './upgrade.ts';
 import { evaluateQuietHours } from '../core/minions/quiet-hours.ts';
 import { inspectLock } from '../core/db-lock.ts';
+export interface AutopilotRuntime {
+  emitActorEntryEvidence?: (role: 'autopilot-parent') => string;
+}
+/** Emit only after autopilot has acquired its admission lock. */
+export function emitAdmittedAutopilotActor(
+  ownsLock: boolean,
+  runtime: AutopilotRuntime,
+): string | undefined {
+  return ownsLock ? runtime.emitActorEntryEvidence?.('autopilot-parent') : undefined;
+}
+
+
 
 /**
  * v0.37.7.0 #1162 — classify autopilot reconnect-loop errors.
@@ -304,7 +316,11 @@ async function attemptAutopilotSelfUpgrade(
   }
 }
 
-export async function runAutopilot(engine: BrainEngine, args: string[]) {
+export async function runAutopilot(
+  engine: BrainEngine,
+  args: string[],
+  runtime: AutopilotRuntime = {},
+) {
   if (args.includes('--help') || args.includes('-h')) {
     console.log(
       'Usage: gbrain autopilot [--repo <path>] [--interval N] [--json] [--no-worker]\n' +
@@ -349,6 +365,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
   // same global lockfile and one would silently respawn the other
   // forever.
   const lockPath = gbrainHomePath('autopilot.lock');
+  let ownsLock = false;
   try {
     mkdirSync(gbrainHomePath(), { recursive: true });
     if (existsSync(lockPath)) {
@@ -361,7 +378,10 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
       console.log('Stale lock file found (>10 min). Taking over.');
     }
     writeFileSync(lockPath, String(process.pid));
+    ownsLock = true;
   } catch { /* best-effort */ }
+
+  const correlationId = emitAdmittedAutopilotActor(ownsLock, runtime);
 
   console.log(`Autopilot starting. Repo: ${repoPath}, interval: ${baseInterval}s`);
 
@@ -397,6 +417,7 @@ export async function runAutopilot(engine: BrainEngine, args: string[]) {
       // process.env clone; autopilot doesn't gate shell jobs the way the
       // standalone supervisor does (autopilot is the operator-trust path).
       env: { ...process.env },
+      correlationId,
       maxCrashes: 5,
       isStopping: () => stopping,
       onMaxCrashesExceeded: (count, max) => {

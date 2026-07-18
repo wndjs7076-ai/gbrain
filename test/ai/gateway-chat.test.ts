@@ -23,14 +23,17 @@ import {
   isAvailable,
   getChatModel,
   getChatFallbackChain,
+  chat,
+  expand,
+  toolLoop,
 } from '../../src/core/ai/gateway.ts';
 import { parseModelId, resolveRecipe, assertTouchpoint } from '../../src/core/ai/model-resolver.ts';
 import { AIConfigError } from '../../src/core/ai/errors.ts';
-import { listRecipes, getRecipe } from '../../src/core/ai/recipes/index.ts';
+import { listRecipes, getRecipe, RECIPES } from '../../src/core/ai/recipes/index.ts';
 
 describe('chat touchpoint — recipe registry', () => {
-  test('all six chat-capable providers ship a chat touchpoint with supports_subagent_loop', () => {
-    const expected = ['anthropic', 'openai', 'google', 'deepseek', 'groq', 'together'];
+  test('all seven chat-capable providers ship a chat touchpoint with supports_subagent_loop', () => {
+    const expected = ['anthropic', 'openai', 'google', 'deepseek', 'groq', 'together', 'codex'];
     for (const id of expected) {
       const r = getRecipe(id);
       expect(r, `recipe missing: ${id}`).toBeDefined();
@@ -60,6 +63,7 @@ describe('chat touchpoint — recipe registry', () => {
     expect(getRecipe('deepseek')!.base_url_default).toBe('https://api.deepseek.com/v1');
     expect(getRecipe('groq')!.base_url_default).toBe('https://api.groq.com/openai/v1');
     expect(getRecipe('together')!.base_url_default).toBe('https://api.together.xyz/v1');
+    expect(getRecipe('codex')!.base_url_default).toBe('http://127.0.0.1:11435/v1');
   });
 });
 
@@ -217,5 +221,106 @@ describe('chat touchpoint — chat() smoke + stop-reason mapping (Codex D8)', ()
     // body is just a runtime touch.
     const mod = await import('../../src/core/ai/gateway.ts');
     expect(mod).toBeDefined();
+  });
+});
+describe('codex gateway transport', () => {
+  beforeEach(() => resetGateway());
+
+  test('uses only chat completions with the pinned model, preserves raw response model presence, and rejects configured Codex extensions', async () => {
+    const codex = getRecipe('codex')!;
+    const requests: Array<{ url: string; headers: Headers; body: any }> = [];
+    const responseModels: Array<string | undefined> = [
+      'gpt-5.6-sol',
+      'gpt-5.6-sol-upstream',
+      undefined,
+      'gpt-5.6-sol',
+      'gpt-5.6-sol',
+      'gpt-5.6-sol',
+    ];
+    let requestIndex = 0;
+    const fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const body = await request.json();
+      requests.push({ url: request.url, headers: request.headers, body });
+      const model = responseModels[requestIndex++];
+      const toolCall = requestIndex === 5;
+      return Response.json({
+        id: `codex-${requestIndex}`,
+        object: 'chat.completion',
+        created: 0,
+        ...(model ? { model } : {}),
+        choices: [{
+          index: 0,
+          message: toolCall
+            ? { role: 'assistant', content: null, tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'lookup', arguments: '{"term":"sol"}' } }] }
+            : { role: 'assistant', content: requestIndex === 4 ? '{"queries":["sol query"]}' : 'ok' },
+          finish_reason: toolCall ? 'tool_calls' : 'stop',
+        }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      });
+    };
+
+    RECIPES.set('codex', {
+      ...codex,
+      resolveOpenAICompatConfig: () => ({
+        baseURL: 'https://codex.test/v1',
+        fetch: fetch as typeof globalThis.fetch,
+      }),
+    });
+    try {
+      configureGateway({
+        chat_model: 'codex:gpt-5.6-sol',
+        expansion_model: 'codex:gpt-5.6-sol',
+        env: {
+          OPENAI_API_KEY: 'hostile-openai-key',
+          CODEX_SHIM_API_KEY: 'hostile-codex-key',
+          ANTHROPIC_API_KEY: 'hostile-anthropic-key',
+        },
+      });
+
+      const match = await chat({ messages: [{ role: 'user', content: 'hello' }] });
+      const mismatch = await chat({ messages: [{ role: 'user', content: 'again' }] });
+      const absent = await chat({ messages: [{ role: 'user', content: 'once more' }] });
+      expect(match.model).toBe('codex:gpt-5.6-sol');
+      expect(match.upstreamModelId).toBe('gpt-5.6-sol');
+      expect(mismatch.model).toBe('codex:gpt-5.6-sol');
+      expect(mismatch.upstreamModelId).toBe('gpt-5.6-sol-upstream');
+      expect(absent.model).toBe('codex:gpt-5.6-sol');
+      expect(absent.upstreamModelId).toBeUndefined();
+
+      expect(await expand('sol')).toEqual(['sol', 'sol query']);
+      const loop = await toolLoop({
+        model: 'codex:gpt-5.6-sol',
+        initialMessages: [{ role: 'user', content: 'use lookup' }],
+        tools: [{ name: 'lookup', description: 'lookup a term', inputSchema: { type: 'object', properties: { term: { type: 'string' } }, required: ['term'] } }],
+        toolHandlers: new Map([['lookup', { execute: async input => ({ input }) }]]),
+      });
+      expect(loop.stopReason).toBe('end');
+      expect(loop.finalText).toBe('ok');
+
+      expect(requests).toHaveLength(6);
+      for (const request of requests) {
+        expect(request.url).toBe('https://codex.test/v1/chat/completions');
+        expect(request.url).not.toContain('/responses');
+        expect(request.url).not.toContain('/v1/models');
+        expect(request.headers.get('authorization')).toBe('Bearer unauthenticated');
+        expect(request.body.model).toBe('gpt-5.6-sol');
+      }
+      expect(requests[5].body.messages.some((message: any) => message.role === 'tool')).toBe(true);
+    } finally {
+      RECIPES.set('codex', codex);
+      resetGateway();
+    }
+  });
+  test('does not admit configured models beyond the immutable Codex catalog', async () => {
+    configureGateway({
+      chat_model: 'codex:gpt-5.5',
+      expansion_model: 'codex:gpt-5.5',
+      env: {},
+    });
+
+    await expect(chat({ messages: [{ role: 'user', content: 'hello' }] }))
+      .rejects.toThrow('gpt-5.5');
+    expect(await expand('sol')).toEqual(['sol']);
   });
 });

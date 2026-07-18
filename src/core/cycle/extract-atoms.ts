@@ -70,6 +70,23 @@ const EXTRACTABLE_PAGE_TYPES = [
 ] as const;
 const PAGE_DISCOVERY_BUDGET = 50;
 const MIN_PAGE_CHARS_FOR_EXTRACTION = 500;
+const MODEL_ID_COMPONENT_PATTERN = /^[a-z0-9][a-z0-9._-]*$/i;
+const UPSTREAM_MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._-]*:[a-z0-9][a-z0-9._-]*$/i;
+
+function upstreamModelId(result: unknown): string | undefined {
+  const chatResult = result as { upstreamModelId?: unknown; providerId?: unknown };
+  if (typeof chatResult.upstreamModelId !== 'string') return undefined;
+  const modelId = chatResult.upstreamModelId.trim();
+  if (UPSTREAM_MODEL_ID_PATTERN.test(modelId)) return modelId;
+  if (
+    MODEL_ID_COMPONENT_PATTERN.test(modelId)
+    && typeof chatResult.providerId === 'string'
+    && MODEL_ID_COMPONENT_PATTERN.test(chatResult.providerId)
+  ) {
+    return `${chatResult.providerId}:${modelId}`;
+  }
+  return undefined;
+}
 
 export interface ExtractAtomsOpts {
   brainDir?: string;
@@ -455,6 +472,8 @@ export async function runPhaseExtractAtoms(
   const failures: Array<{ source: string; error: string }> = [];
   let estimatedSpendUsd = 0;
   const budgetCap = DEFAULT_BUDGET_USD;
+  const responseModelIds = new Set<string>();
+  let hasCompleteResponseModelIdentity = true;
 
   // v0.41.19.0 (T3): throttled yield helper. Fires `opts.yieldDuringPhase`
   // every 30s. Cycle.ts threads `buildYieldDuringPhase(lock, outer)` so
@@ -503,6 +522,12 @@ export async function runPhaseExtractAtoms(
       // codex flagged. The 30s throttle inside maybeYield bounds the
       // actual refresh rate so this is cheap when calls are fast.
       await maybeYield();
+      const responseModelId = upstreamModelId(result);
+      if (responseModelId === undefined) {
+        hasCompleteResponseModelIdentity = false;
+      } else {
+        responseModelIds.add(responseModelId);
+      }
 
       // Rough cost estimate — Haiku at ~$0.80/M input + $4/M output
       estimatedSpendUsd +=
@@ -570,6 +595,10 @@ export async function runPhaseExtractAtoms(
   // audit-trail / search-visibility surfaces don't block the phase result.
   if (!opts.dryRun && totalAtomsExtracted > 0) {
     const runId = `atoms-${Date.now().toString(36)}-${sourceId.slice(0, 4)}`;
+    const modelIds = hasCompleteResponseModelIdentity && responseModelIds.size > 0
+      ? [...responseModelIds].sort()
+      : undefined;
+    const modelId = modelIds?.length === 1 ? modelIds[0] : undefined;
     try {
       await writeReceipt(engine, {
         kind: 'atoms',
@@ -579,6 +608,8 @@ export async function runPhaseExtractAtoms(
         extracted_at: new Date().toISOString(),
         total_rows: totalAtomsExtracted,
         cost_usd: estimatedSpendUsd,
+        ...(modelIds && { model_ids: modelIds }),
+        ...(modelId && { model_id: modelId }),
         summary:
           `Extracted ${totalAtomsExtracted} atoms from ` +
           `${transcriptsProcessed} transcripts + ${pagesProcessed} pages.`,

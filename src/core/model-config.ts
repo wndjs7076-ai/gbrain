@@ -39,9 +39,8 @@ export interface ResolveModelOpts {
    * before the env var. Routing groups: `utility` (haiku-class, classification
    * + expansion + verdict), `reasoning` (sonnet-class, default chat +
    * synthesis + fact extraction), `deep` (opus-class, expensive reasoning),
-   * `subagent` (Anthropic-only multi-turn tool loop — never inherits a
-   * non-Anthropic `models.default`; falls back to TIER_DEFAULTS.subagent
-   * with a one-shot stderr warn instead).
+   * subagent (multi-turn tool loop — selected models are preserved and
+   * admitted by the shared subagent admission gate).
    */
   tier?: ModelTier;
   /** Hardcoded last-resort fallback. */
@@ -63,11 +62,8 @@ export const DEFAULT_ALIASES: Record<string, string> = {
 };
 
 /**
- * Default model for each tier. Used as the hardcoded fallback when no
- * `models.tier.<tier>` config + no `models.default` is set. Subagent gets
- * Sonnet (Anthropic Messages API tool-loop shape required); reasoning gets
- * Sonnet (default workhorse); deep gets Opus 4.7 (expensive reasoning);
- * utility gets Haiku (fast classification).
+ * `subagent` defaults to Sonnet only when no configured source is selected;
+ * explicit selections are preserved for shared admission diagnostics.
  *
  * Users override via `gbrain config set models.tier.<tier> <model>`.
  */
@@ -77,16 +73,46 @@ export const TIER_DEFAULTS: Record<ModelTier, string> = {
   deep:      'anthropic:claude-opus-4-7',
   subagent:  'anthropic:claude-sonnet-4-6',
 };
+export interface ResolvedSubagentModel {
+  model: string;
+  source: 'models.subagent' | 'models.default' | 'models.tier.subagent' | 'env:GBRAIN_MODEL' | 'TIER_DEFAULTS.subagent';
+}
 
 /**
- * v0.31.12 subagent runtime enforcement (layer 2).
+ * Resolve the canonical subagent model chain without capability fallback.
+ * Callers must reject an unusable selected model rather than silently
+ * substituting a provider, so queueing and dispatch preserve the same contract.
+ */
+export async function resolveSubagentModel(engine: BrainEngine | null): Promise<ResolvedSubagentModel> {
+  const configuredSources: Array<readonly [ResolvedSubagentModel['source'], string]> = [
+    ['models.subagent', 'models.subagent'],
+    ['models.default', 'models.default'],
+    ['models.tier.subagent', 'models.tier.subagent'],
+  ];
+  if (engine) {
+    for (const [source, key] of configuredSources) {
+      const value = await engine.getConfig(key);
+      if (value?.trim()) {
+        return { model: await resolveAlias(engine, value.trim()), source };
+      }
+    }
+  }
+  const env = process.env.GBRAIN_MODEL;
+  if (env?.trim()) {
+    return { model: await resolveAlias(engine, env.trim()), source: 'env:GBRAIN_MODEL' };
+  }
+  return {
+    model: await resolveAlias(engine, TIER_DEFAULTS.subagent),
+    source: 'TIER_DEFAULTS.subagent',
+  };
+}
+
+/**
+ * Return whether a resolved provider/model identity uses Anthropic.
  *
- * Returns true if a resolved `provider:model` (or bare model id) points at
- * an Anthropic-shape API. The subagent loop in
- * `src/core/minions/handlers/subagent.ts` makes Anthropic Messages API calls
- * with prompt caching on system + tools; routing it elsewhere silently
- * breaks. When `tier === 'subagent'` resolves to a non-Anthropic provider,
- * we log a stderr warn AND fall back to `TIER_DEFAULTS.subagent`.
+ * The shared admission evaluator uses this only to select the legacy
+ * Anthropic route when the gateway loop is disabled. It never substitutes
+ * or falls back to another model.
  */
 export function isAnthropicProvider(modelString: string): boolean {
   if (!modelString) return false;
@@ -104,7 +130,6 @@ export function isAnthropicProvider(modelString: string): boolean {
   return model.toLowerCase().startsWith('claude-');
 }
 
-const _subagentTierWarningsEmitted = new Set<string>();
 
 // Module-level set of deprecated config keys we've already warned about.
 // Reset on process restart; one warning per (key, process) per Codex P1 #11.
@@ -169,16 +194,14 @@ export async function resolveModel(
     // 4. Global default
     const def = await engine.getConfig('models.default');
     if (def && def.trim()) {
-      const resolved = await resolveAlias(engine, def.trim());
-      return enforceSubagentCapable(resolved, opts.tier, 'models.default');
+      return await resolveAlias(engine, def.trim());
     }
 
     // 5. Tier override (v0.31.12)
     if (opts.tier) {
       const tierVal = await engine.getConfig(`models.tier.${opts.tier}`);
       if (tierVal && tierVal.trim()) {
-        const resolved = await resolveAlias(engine, tierVal.trim());
-        return enforceSubagentCapable(resolved, opts.tier, `models.tier.${opts.tier}`);
+        return await resolveAlias(engine, tierVal.trim());
       }
     }
   }
@@ -186,8 +209,7 @@ export async function resolveModel(
   // 6. Env var
   const env = process.env[envVar];
   if (env && env.trim()) {
-    const resolved = await resolveAlias(engine, env.trim());
-    return enforceSubagentCapable(resolved, opts.tier, `env:${envVar}`);
+    return await resolveAlias(engine, env.trim());
   }
 
   // 7. Tier default (v0.31.12 — when no override beats us, the tier's
@@ -200,98 +222,6 @@ export async function resolveModel(
   return await resolveAlias(engine, opts.fallback);
 }
 
-/**
- * v0.31.12 subagent runtime enforcement (layer 2): if `tier === 'subagent'`
- * resolved to a non-Anthropic model, warn once per (source, model) and fall
- * back to `TIER_DEFAULTS.subagent`. Source is the resolution-chain step that
- * produced the bad value (`models.default`, `models.tier.subagent`, etc.) so
- * the user sees where to fix it.
- *
- * Returns the resolved value unchanged for non-subagent tiers or when the
- * resolved value is already Anthropic.
- */
-/**
- * v0.38 (D7) — replaces the legacy `enforceSubagentAnthropic` with a
- * capability-based gate. The check now asks "can this model run a subagent
- * tool loop?" via the recipe-driven capability classifier instead of "is
- * this Anthropic?". Result:
- *
- *   - `unusable:no_tools` → fall back to TIER_DEFAULTS.subagent + warn (the
- *     loop literally cannot dispatch tools, so the resolved model is wrong)
- *   - `unknown` → fall back to TIER_DEFAULTS.subagent + warn (unknown provider
- *     — defensive: don't burn money on a model we can't verify supports tools)
- *   - `degraded:no_caching` → return resolved; warn once per (source, model)
- *     about cost regression
- *   - `degraded:no_parallel` → return resolved; info-log
- *   - `ok` → return resolved unchanged
- *
- * Once-per-(source, model) warn seam preserved from v0.31.12 (same Set, same
- * suppression key) so doctor + first-call surfaces don't double-warn.
- */
-function enforceSubagentCapable(resolved: string, tier: ModelTier | undefined, source: string): string {
-  if (tier !== 'subagent') return resolved;
-
-  // Lazy import keeps capabilities.ts out of model-config's eager-load surface
-  // (capabilities → model-resolver → recipes; this would create a cycle if
-  // model-config itself were imported by recipes, which it isn't, but
-  // defensive against future drift).
-  let verdict: 'ok' | 'degraded:no_caching' | 'degraded:no_parallel' | 'unusable:no_tools' | 'unknown';
-  try {
-    // Synchronous-style import via require shim isn't available in ESM; the
-    // helper is pure, so a synchronous static import is fine here. Pulling
-    // from capabilities.ts directly:
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const cap = require('./ai/capabilities.ts') as typeof import('./ai/capabilities.ts');
-    verdict = cap.classifyCapabilities(resolved);
-  } catch {
-    // If the import fails (e.g. malformed recipe registry during boot), be
-    // permissive and just return the resolved model — surface the underlying
-    // issue at gateway call time.
-    return resolved;
-  }
-
-  const key = `${source}:${resolved}`;
-  if (verdict === 'unusable:no_tools' || verdict === 'unknown') {
-    if (!_subagentTierWarningsEmitted.has(key)) {
-      _subagentTierWarningsEmitted.add(key);
-      const reason = verdict === 'unusable:no_tools'
-        ? `lacks tool-calling support`
-        : `is an unrecognized provider`;
-      process.stderr.write(
-        `[models] tier.subagent resolved to "${resolved}" via "${source}", which ${reason}. ` +
-        `The subagent tool loop cannot run on this model — falling back to ${TIER_DEFAULTS.subagent}. ` +
-        `Fix: gbrain config set models.tier.subagent <provider>:<model-with-tools>\n`,
-      );
-    }
-    return TIER_DEFAULTS.subagent;
-  }
-
-  if (verdict === 'degraded:no_caching') {
-    if (!_subagentTierWarningsEmitted.has(key)) {
-      _subagentTierWarningsEmitted.add(key);
-      process.stderr.write(
-        `[models] tier.subagent resolved to "${resolved}" via "${source}" — provider does not support prompt caching. ` +
-        `The loop will run hot (cost scales linearly with conversation length). ` +
-        `For lower cost on long loops, set models.tier.subagent to an Anthropic model.\n`,
-      );
-    }
-  }
-  // degraded:no_parallel and ok return resolved unchanged (no warn).
-  return resolved;
-}
-
-/**
- * @deprecated v0.38 — renamed to `enforceSubagentCapable`. The old name and
- * Anthropic-only semantics are preserved as a thin wrapper for any external
- * callers (extensions, plugins) that imported it. New code MUST call
- * `enforceSubagentCapable` instead.
- */
-function enforceSubagentAnthropic(resolved: string, tier: ModelTier | undefined, source: string): string {
-  return enforceSubagentCapable(resolved, tier, source);
-}
-// Keep `enforceSubagentAnthropic` available for back-compat consumers that
-// imported it. Marked unused-but-needed so the linter doesn't flag it.
-void enforceSubagentAnthropic;
 
 /**
  * Resolve a name (possibly an alias) to its full provider model id. Order:
@@ -324,5 +254,4 @@ export async function resolveAlias(
 /** Test-only helper: clear the deprecation-warning memo so tests re-emit. */
 export function _resetDeprecationWarningsForTest(): void {
   _deprecationWarningsEmitted.clear();
-  _subagentTierWarningsEmitted.clear();
 }

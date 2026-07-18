@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withEnv } from './helpers/with-env.ts';
@@ -12,13 +12,17 @@ import {
   isCacheFresh,
   isSnoozeActive,
   parseMarker,
+  parseJustUpgradedBreadcrumb,
   readSnooze,
   readUpdateCache,
   reconcileBreadcrumb,
+  resolveEffectiveSelfUpgradeState,
   resolveSelfUpgradeMode,
   snoozeDurationMs,
+  writeJustUpgraded,
   writeSnooze,
   writeUpdateCache,
+  justUpgradedPath,
   type DecideSelfUpgradeInputs,
 } from '../src/core/self-upgrade.ts';
 
@@ -231,13 +235,20 @@ describe('cache', () => {
 });
 
 describe('writeJustUpgraded', () => {
-  test('writes the from-version breadcrumb the CLI startup hook reads', async () => {
-    await withTmpHome(async () => {
-      const { writeJustUpgraded, justUpgradedPath } = await import('../src/core/self-upgrade.ts');
-      const { readFileSync } = await import('node:fs');
+  test('writes only a valid from-version breadcrumb', async () => {
+    await withTmpHome(() => {
       writeJustUpgraded('0.42.0');
-      expect(readFileSync(justUpgradedPath(), 'utf8').trim()).toBe('0.42.0');
+      expect(readFileSync(justUpgradedPath(), 'utf8')).toBe('0.42.0\n');
+
+      writeJustUpgraded('0.42.0\nseeded-secret');
+      expect(readFileSync(justUpgradedPath(), 'utf8')).toBe('0.42.0\n');
     });
+  });
+
+  test('accepts exactly one version token and rejects forged breadcrumb content', () => {
+    expect(parseJustUpgradedBreadcrumb('0.42.0\n')).toBe('0.42.0');
+    expect(parseJustUpgradedBreadcrumb('0.42.0\nseeded-secret')).toBeNull();
+    expect(parseJustUpgradedBreadcrumb('0.42.0 seeded-secret')).toBeNull();
   });
 });
 
@@ -282,5 +293,9 @@ describe('resolveSelfUpgradeMode', () => {
     await withEnv({ GBRAIN_SELF_UPGRADE_MODE: 'off' }, () => {
       expect(resolveSelfUpgradeMode({ self_upgrade: { mode: 'auto' } })).toBe('off');
     });
+  });
+  test('reports valid env provenance without relying on file-plane state', () => {
+    expect(resolveEffectiveSelfUpgradeState(undefined, { GBRAIN_SELF_UPGRADE_MODE: 'off' }))
+      .toEqual({ mode: 'off', provenance: 'env' });
   });
 });

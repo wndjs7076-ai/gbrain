@@ -68,3 +68,24 @@ describe('classifyCapabilities (D6 — three-tier capability verdict)', () => {
     expect(classifyCapabilities('voyage:voyage-3-large')).toBe('unknown');
   });
 });
+describe('subagent-loop strict enablement', () => {
+  it('enables only boolean true and the exact true/1 string flags', async () => {
+    const { isSubagentLoopEnabled } = await import('../../src/core/ai/capabilities.ts');
+
+    for (const value of [true, 'true', '1']) {
+      expect(isSubagentLoopEnabled(value)).toBe(true);
+    }
+    for (const value of [false, 'false', 'yes', 'on', 'TRUE', ' true ', undefined, null, 1]) {
+      expect(isSubagentLoopEnabled(value)).toBe(false);
+    }
+  });
+
+  it('classifies the certified Codex target as usable by the subagent loop', () => {
+    expect(classifyCapabilities('codex:gpt-5.6-sol')).toBe('degraded:no_caching');
+  });
+
+  it('enforces only the fixed local Codex catalog and preserves hosted compatible ids', () => {
+    expect(classifyCapabilities('codex:gpt-5.5')).toBe('unknown');
+    expect(classifyCapabilities('deepseek:operator-selected-model')).toBe('degraded:no_caching');
+  });
+});

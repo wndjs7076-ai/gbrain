@@ -72,6 +72,8 @@ export interface ExtractReceiptInput {
   cost_usd: number;
   /** LLM model id (optional; only for LLM-backed extractors). */
   model_id?: string;
+  /** Sorted unique model ids reported by upstream LLM responses. */
+  model_ids?: string[];
   /** Eval gate verdict (optional; only when a gate fired). */
   eval_pass?: boolean;
   /** Eval gate score (optional; companion to eval_pass). */
@@ -81,6 +83,11 @@ export interface ExtractReceiptInput {
 }
 
 const RUN_ID_SHORT_LEN = 8;
+function sortedUniqueModelIds(modelIds: string[] | undefined): string[] | undefined {
+  if (!modelIds?.length) return undefined;
+  return [...new Set(modelIds)].sort();
+}
+
 
 /**
  * Truncate a run id to the standard 8-char short form used in slug
@@ -138,6 +145,10 @@ function buildReceiptBody(input: ExtractReceiptInput): string {
   if (input.model_id) {
     lines.push(`Model: \`${input.model_id}\``);
   }
+  const modelIds = sortedUniqueModelIds(input.model_ids);
+  if (modelIds) {
+    lines.push(`Models: ${modelIds.map(modelId => `\`${modelId}\``).join(', ')}`);
+  }
   if (typeof input.eval_pass === 'boolean') {
     const verdict = input.eval_pass ? 'PASS' : 'FAIL';
     const score = typeof input.eval_score === 'number'
@@ -166,6 +177,8 @@ function buildReceiptFrontmatter(input: ExtractReceiptInput): Record<string, unk
     cost_usd: input.cost_usd,
   };
   if (input.model_id) fm.model_id = input.model_id;
+  const modelIds = sortedUniqueModelIds(input.model_ids);
+  if (modelIds) fm.model_ids = modelIds;
   if (typeof input.eval_pass === 'boolean') fm.eval_pass = input.eval_pass;
   if (typeof input.eval_score === 'number') fm.eval_score = input.eval_score;
   return fm;

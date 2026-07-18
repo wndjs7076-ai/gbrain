@@ -2740,88 +2740,50 @@ async function checkEmbeddingEnvOverride(engine: BrainEngine): Promise<Check> {
 
 export async function checkSubagentCapability(engine: BrainEngine): Promise<Check> {
   try {
-    const { classifyCapabilities } = await import('../core/ai/capabilities.ts');
-    const tierSubagent = await engine.getConfig('models.tier.subagent');
-    const modelsDefault = await engine.getConfig('models.default');
+    const { evaluateSubagentAdmission } = await import('../core/ai/capabilities.ts');
+    const { model: resolvedSubagentModel, source: resolvedSubagentSource } =
+      await (await import('../core/model-config.ts')).resolveSubagentModel(engine);
+    const gatewayLoopValue = await engine.getConfig('agent.use_gateway_loop').catch(() => null);
+    const admission = evaluateSubagentAdmission(resolvedSubagentModel, gatewayLoopValue);
+    const remediation = resolvedSubagentSource === 'env:GBRAIN_MODEL'
+      ? 'Change or unset `GBRAIN_MODEL` in your shell profile / .env.'
+      : resolvedSubagentSource === 'TIER_DEFAULTS.subagent'
+        ? 'Set an explicit override with `gbrain config set models.subagent <provider>:<model-with-tools>`.'
+        : `Fix: \`gbrain config set ${resolvedSubagentSource} <provider>:<model-with-tools>\`.`;
 
-    // Helper: explain a verdict in user-facing terms.
-    const explain = (resolved: string, source: string): Check | null => {
-      const verdict = classifyCapabilities(resolved);
-      if (verdict === 'unusable:no_tools') {
-        return {
-          name: 'subagent_capability',
-          status: 'warn',
-          message:
-            `${source} is "${resolved}" but that provider/model lacks native tool calling. ` +
-            `The subagent loop cannot run on this model — runtime will fall back to claude-sonnet-4-6. ` +
-            `Fix: \`gbrain config set ${source} <provider>:<model-with-tools>\` (e.g. anthropic:claude-sonnet-4-6 or openai:gpt-5.2).`,
-        };
-      }
-      if (verdict === 'unknown') {
-        return {
-          name: 'subagent_capability',
-          status: 'warn',
-          message:
-            `${source} is "${resolved}" which references an unknown provider. ` +
-            `Use a recipe-declared provider. ` +
-            `Fix: \`gbrain config set ${source} anthropic:claude-sonnet-4-6\` or pick another known provider.`,
-        };
-      }
-      if (verdict === 'degraded:no_caching') {
-        return {
-          name: 'subagent_capability',
-          status: 'warn',
-          message:
-            `${source} is "${resolved}" — provider does not support prompt caching. ` +
-            `The subagent loop runs hot (cost scales linearly with conversation length). ` +
-            `For lower cost on long loops, use an Anthropic model: ` +
-            `\`gbrain config set models.tier.subagent anthropic:claude-sonnet-4-6\`.`,
-        };
-      }
-      return null;
-    };
-
-    if (tierSubagent) {
-      const issue = explain(tierSubagent, 'models.tier.subagent');
-      if (issue) return issue;
-    } else if (modelsDefault) {
-      const issue = explain(modelsDefault, 'models.default');
-      if (issue) return issue;
+    if (!admission.accepted) {
+      return {
+        name: 'subagent_capability',
+        status: 'warn',
+        message:
+          `${resolvedSubagentSource} is "${resolvedSubagentModel}" but ${admission.reason}. ` +
+          (admission.reason?.includes('gateway_loop')
+            ? 'Enable the gateway loop with `gbrain config set agent.use_gateway_loop true`, use an Anthropic model, or '
+            : '') +
+          remediation,
+      };
     }
-    // v0.37 (T10 / D7) + v0.38 (D7 capability rename): warn when the configured
-    // chat_model is non-Anthropic AND ANTHROPIC_API_KEY isn't set. With
-    // agent.use_gateway_loop=false (the v0.38 default), subagent jobs still
-    // require Anthropic at runtime; without the key, gbrain dream / gbrain
-    // agent run / gbrain autopilot will all fail at job submission. Catches
-    // the post-init drift case the init-time caveat would have shown if init
-    // had been re-run.
-    try {
-      const { loadConfig } = await import('../core/config.ts');
-      const cfg = loadConfig();
-      const chatModel = cfg?.chat_model;
-      const gatewayLoopRaw = await engine.getConfig('agent.use_gateway_loop').catch(() => null);
-      const gatewayLoopEnabled = typeof gatewayLoopRaw === 'string'
-        && ['true', '1', 'yes', 'on'].includes(gatewayLoopRaw.trim().toLowerCase());
-      const { isAnthropicProvider } = await import('../core/model-config.ts');
-      if (chatModel && !isAnthropicProvider(chatModel) && !process.env.ANTHROPIC_API_KEY && !gatewayLoopEnabled) {
-        return {
-          name: 'subagent_capability',
-          status: 'warn',
-          message:
-            `chat_model is "${chatModel}" (non-Anthropic) and ANTHROPIC_API_KEY is not set. ` +
-            `Subagent features (gbrain dream, gbrain agent run, gbrain autopilot) will fail at job submission ` +
-            `unless agent.use_gateway_loop=true. Chat alone (gbrain think) still works. ` +
-            `Either set ANTHROPIC_API_KEY or enable: \`gbrain config set agent.use_gateway_loop true\`.`,
-        };
-      }
-    } catch { /* loadConfig may throw; fall through */ }
 
+    if (admission.verdict === 'degraded:no_caching') {
+      return {
+        name: 'subagent_capability',
+        status: 'warn',
+        message:
+          `${resolvedSubagentSource} is "${resolvedSubagentModel}" — the loop is supported but prompt caching is unavailable. ` +
+          'Long loops may cost more.',
+      };
+    }
+    if (admission.verdict === 'degraded:no_parallel') {
+      return {
+        name: 'subagent_capability',
+        status: 'ok',
+        message: `Subagent model resolves to "${resolvedSubagentModel}" via ${resolvedSubagentSource}; tool-loop support is serial-only`,
+      };
+    }
     return {
       name: 'subagent_capability',
       status: 'ok',
-      message: tierSubagent
-        ? `Subagent tier resolves to "${tierSubagent}" with full tool-loop capability`
-        : `Subagent tier resolves to default (claude-sonnet-4-6) — full tool-loop capability`,
+      message: `Subagent model resolves to "${resolvedSubagentModel}" via ${resolvedSubagentSource} with full tool-loop capability`,
     };
   } catch (e) {
     return {

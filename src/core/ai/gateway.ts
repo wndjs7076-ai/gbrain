@@ -156,7 +156,9 @@ function registerExtendedModel(modelStr: string): void {
 }
 
 function getExtendedModelsForProvider(providerId: string): ReadonlySet<string> | undefined {
-  return _extendedModels.get(providerId);
+  // Codex is a local fixed-model recipe. Unlike proxy recipes, its catalog is
+  // an enforcement boundary rather than a discovery hint.
+  return providerId === 'codex' ? undefined : _extendedModels.get(providerId);
 }
 
 /**
@@ -2430,12 +2432,14 @@ export interface ChatResult {
     cache_read_tokens: number;
     cache_creation_tokens: number;
   };
-  /** "provider:modelId" string of the model that actually answered. */
+  /** Selected "provider:modelId" request identity; only upstreamModelId is response evidence. */
   model: string;
   /** Recipe id for the answering provider. */
   providerId: string;
   /** Raw provider metadata (Anthropic-specific cache fields, OpenAI finish_reason, etc.) for downstream callers that need it. */
   providerMetadata?: Record<string, any>;
+  /** Raw provider response model identifier, when present on the wire. */
+  upstreamModelId?: string;
 }
 
 export interface ChatOpts {
@@ -2846,6 +2850,12 @@ export async function chat(opts: ChatOpts): Promise<ChatResult> {
 
     const usage = (result as any).usage ?? {};
     const providerMetadata = (result as any).providerMetadata as Record<string, any> | undefined;
+    const rawResponse = recipe.implementation === 'openai-compatible'
+      ? (result as any).response?.body
+      : undefined;
+    const upstreamModelId = typeof rawResponse?.model === 'string'
+      ? rawResponse.model
+      : undefined;
     const anthropicCache = providerMetadata?.anthropic ?? {};
 
     const inTok = Number(usage.inputTokens ?? usage.promptTokens ?? 0);
@@ -2865,6 +2875,7 @@ export async function chat(opts: ChatOpts): Promise<ChatResult> {
       model: `${recipe.id}:${modelId}`,
       providerId: recipe.id,
       providerMetadata,
+      ...(upstreamModelId ? { upstreamModelId } : {}),
     };
   } catch (err) {
     // Pessimistic fallback (A3 amended): when err.usage isn't there, charge

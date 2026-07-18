@@ -253,10 +253,19 @@ export function justUpgradedPath(): string {
 /**
  * Record the version we just upgraded FROM, so the next `gbrain` invocation's
  * startup hook can print the one-time `JUST_UPGRADED <from> <to>` confirmation
- * and then delete the breadcrumb. Best-effort: a failed write just means no
- * confirmation line. Atomic so a concurrent read never sees a torn file.
+ * and then delete the breadcrumb. The on-disk representation is exactly one
+ * version token plus the optional trailing newline written by
+ * `writeJustUpgraded`; anything else is untrusted local state. Best-effort: a
+ * failed write just means no confirmation line. Atomic so a concurrent read
+ * never sees a torn file.
  */
+export function parseJustUpgradedBreadcrumb(content: string): string | null {
+  const match = /^(\S+)\r?\n?$/.exec(content);
+  return match && isValidVersionString(match[1]) ? match[1] : null;
+}
+
 export function writeJustUpgraded(fromVersion: string): void {
+  if (!isValidVersionString(fromVersion)) return;
   try {
     atomicWrite(justUpgradedPath(), fromVersion + '\n');
   } catch {
@@ -469,18 +478,34 @@ function normalizeMode(raw: unknown): SelfUpgradeMode | null {
   return null;
 }
 
+export type SelfUpgradeModeProvenance = 'env' | 'config' | 'default';
+
+export interface EffectiveSelfUpgradeState {
+  mode: SelfUpgradeMode;
+  provenance: SelfUpgradeModeProvenance;
+}
+
 /**
  * Resolve the effective mode from env > file-plane config > default `notify`.
- * Takes a loosely-typed config so it doesn't pull the full GBrainConfig type
- * onto the hot path. Env (`GBRAIN_SELF_UPGRADE_MODE`) is the operator / CI
- * escape hatch.
+ * The provenance is safe to emit in process diagnostics: it identifies only
+ * the winning control plane, never the configured value's source contents.
  */
+export function resolveEffectiveSelfUpgradeState(
+  cfg: { self_upgrade?: { mode?: string } } | null | undefined,
+  env: Record<string, string | undefined> = process.env,
+): EffectiveSelfUpgradeState {
+  const fromEnv = normalizeMode(env.GBRAIN_SELF_UPGRADE_MODE);
+  if (fromEnv) return { mode: fromEnv, provenance: 'env' };
+
+  const fromConfig = normalizeMode(cfg?.self_upgrade?.mode);
+  if (fromConfig) return { mode: fromConfig, provenance: 'config' };
+
+  return { mode: 'notify', provenance: 'default' };
+}
+
+/** Resolve only the effective mode for existing callers. */
 export function resolveSelfUpgradeMode(
   cfg: { self_upgrade?: { mode?: string } } | null | undefined,
 ): SelfUpgradeMode {
-  const env = normalizeMode(process.env.GBRAIN_SELF_UPGRADE_MODE);
-  if (env) return env;
-  const fromCfg = normalizeMode(cfg?.self_upgrade?.mode);
-  if (fromCfg) return fromCfg;
-  return 'notify';
+  return resolveEffectiveSelfUpgradeState(cfg).mode;
 }

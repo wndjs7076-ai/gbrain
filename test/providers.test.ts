@@ -34,6 +34,24 @@ describe('envReady', () => {
     expect(envReady(ollama!, {})).toBe(true);
   });
 });
+describe('codex recipe', () => {
+  test('pins the local chat-completions recipe without credential discovery', () => {
+    const codex = getRecipe('codex');
+    expect(codex).toMatchObject({
+      id: 'codex',
+      tier: 'openai-compat',
+      implementation: 'openai-compatible',
+      base_url_default: 'http://127.0.0.1:11435/v1',
+      auth_env: { required: [], optional: [] },
+    });
+    expect(codex!.touchpoints.chat!.models).toEqual(['gpt-5.6-sol']);
+    expect(codex!.touchpoints.expansion!.models).toEqual(['gpt-5.6-sol']);
+    expect(envReady(codex!, {
+      OPENAI_API_KEY: 'hostile-openai-key',
+      CODEX_SHIM_API_KEY: 'hostile-codex-key',
+    })).toBe(true);
+  });
+});
 
 describe('formatRecipeTable', () => {
   test('header row present', () => {

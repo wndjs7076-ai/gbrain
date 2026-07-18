@@ -217,10 +217,10 @@ describe('queue.add trusted-submit gate for subagent', () => {
     expect(ok.name).toBe('subagent_aggregator');
   });
 
-  test('v0.38 S1.7: subagent with any tool-supporting provider passes the queue gate', async () => {
-    // v0.38 D6/D7 — the Anthropic pin is removed. The gateway tool loop
-    // routes any provider with native tool calling. Submit-time guard now
-    // refuses ONLY on unusable:no_tools or unknown verdicts.
+  test('v0.38 S1.7: certified providers pass when the gateway loop is enabled', async () => {
+    // Non-Anthropic providers require the gateway loop and explicit
+    // crash-resumable certification in their recipes.
+    await engine.setConfig('agent.use_gateway_loop', 'true');
     const openaiJob = await queue.add(
       'subagent',
       { prompt: 'hi', model: 'openai:gpt-5.2' },

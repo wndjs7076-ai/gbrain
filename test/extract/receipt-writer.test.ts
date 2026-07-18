@@ -129,6 +129,17 @@ describe('writeReceipt — frontmatter D-EXTRACT-19 belt+suspenders', () => {
     expect(page.frontmatter?.eval_pass).toBe(true);
     expect(page.frontmatter?.eval_score).toBe(8.7);
   });
+  test('stores model_ids sorted and unique while retaining legacy model_id', async () => {
+    const { page } = await writeReceipt(engine, {
+      ...BASE_INPUT,
+      run_id: 'model-ids-run',
+      model_id: 'codex:gpt-5.6-sol',
+      model_ids: ['other:gpt-5.6-sol', 'codex:gpt-5.6-sol', 'other:gpt-5.6-sol'],
+    });
+    expect(page.frontmatter?.model_ids).toEqual(['codex:gpt-5.6-sol', 'other:gpt-5.6-sol']);
+    expect(page.frontmatter?.model_id).toBe('codex:gpt-5.6-sol');
+    expect(page.compiled_truth).toContain('Models: `codex:gpt-5.6-sol`, `other:gpt-5.6-sol`');
+  });
 
   test('omits eval_pass / model_id when not supplied (deterministic extractor)', async () => {
     const { page } = await writeReceipt(engine, {

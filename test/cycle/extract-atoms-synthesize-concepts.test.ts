@@ -34,7 +34,16 @@ beforeEach(async () => {
   await resetPgliteState(engine);
 });
 
-function stubChat(text: string, opts: { input_tokens?: number; output_tokens?: number } = {}): (o: ChatOpts) => Promise<ChatResult> {
+function stubChat(
+  text: string,
+  opts: {
+    input_tokens?: number;
+    output_tokens?: number;
+    upstreamModelId?: unknown;
+    model?: string;
+    providerId?: string;
+  } = {},
+): (o: ChatOpts) => Promise<ChatResult> {
   return async (_o: ChatOpts) => ({
     text,
     blocks: [{ type: 'text', text }],
@@ -45,9 +54,10 @@ function stubChat(text: string, opts: { input_tokens?: number; output_tokens?: n
       cache_read_tokens: 0,
       cache_creation_tokens: 0,
     },
-    model: 'anthropic:claude-haiku-4-5',
-    providerId: 'anthropic',
-  });
+    model: opts.model ?? 'anthropic:claude-haiku-4-5',
+    providerId: opts.providerId ?? 'anthropic',
+    ...(opts.upstreamModelId !== undefined && { upstreamModelId: opts.upstreamModelId }),
+  } as ChatResult);
 }
 
 describe('v0.41 T5: parseAtomsResponse', () => {
@@ -132,6 +142,97 @@ describe('v0.41 T5: runPhaseExtractAtoms via stubbed chat', () => {
       `SELECT slug, type FROM pages WHERE type = 'atom'`,
     );
     expect(rows.length).toBe(2);
+  });
+  test('normalizes a bare Codex wire response identity in the receipt', async () => {
+    const chat = stubChat(
+      `[{"title":"x","atom_type":"insight","body":"b"}]`,
+      { upstreamModelId: 'gpt-5.6-sol', model: 'codex:gpt-5.6-sol', providerId: 'codex' },
+    );
+    await runPhaseExtractAtoms(engine, {
+      _transcripts: [{ filePath: '/x.txt', content: 'c', contentHash: 'receipt-model' }],
+      _pages: [],
+      _chat: chat,
+    });
+
+    const rows = await engine.executeRaw<{ frontmatter: Record<string, unknown> }>(
+      `SELECT frontmatter FROM pages WHERE type = 'extract_receipt'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].frontmatter.model_ids).toEqual(['codex:gpt-5.6-sol']);
+    expect(rows[0].frontmatter.model_id).toBe('codex:gpt-5.6-sol');
+  });
+  test('records a mismatched bare wire model rather than the selected model', async () => {
+    await runPhaseExtractAtoms(engine, {
+      _transcripts: [{ filePath: '/x.txt', content: 'c', contentHash: 'receipt-mismatch' }],
+      _pages: [],
+      _chat: stubChat(
+        `[{"title":"x","atom_type":"insight","body":"b"}]`,
+        {
+          upstreamModelId: 'gpt-5.6-sol-upstream',
+          model: 'codex:gpt-5.6-sol',
+          providerId: 'codex',
+        },
+      ),
+    });
+
+    const rows = await engine.executeRaw<{ frontmatter: Record<string, unknown> }>(
+      `SELECT frontmatter FROM pages WHERE type = 'extract_receipt'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].frontmatter.model_ids).toEqual(['codex:gpt-5.6-sol-upstream']);
+    expect(rows[0].frontmatter.model_id).toBe('codex:gpt-5.6-sol-upstream');
+  });
+
+  test('leaves response provenance inconclusive for absent or invalid identities', async () => {
+    for (const upstreamModelId of [undefined, 'not a model id']) {
+      await resetPgliteState(engine);
+      await runPhaseExtractAtoms(engine, {
+        _transcripts: [{ filePath: '/x.txt', content: 'c', contentHash: `receipt-${String(upstreamModelId)}` }],
+        _pages: [],
+        _chat: stubChat(`[{"title":"x","atom_type":"insight","body":"b"}]`, { upstreamModelId }),
+      });
+
+      const rows = await engine.executeRaw<{ frontmatter: Record<string, unknown> }>(
+        `SELECT frontmatter FROM pages WHERE type = 'extract_receipt'`,
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0].frontmatter.model_ids).toBeUndefined();
+      expect(rows[0].frontmatter.model_id).toBeUndefined();
+    }
+  });
+
+  test('records multiple response identities without claiming a legacy model_id', async () => {
+    let call = 0;
+    const chat = async (_o: ChatOpts) => {
+      const upstreamModelId = [
+        'other:gpt-5.6-sol',
+        'codex:gpt-5.6-sol',
+      ][call++];
+      return {
+        text: `[{"title":"x${call}","atom_type":"insight","body":"b"}]`,
+        blocks: [],
+        stopReason: 'end' as const,
+        usage: { input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_creation_tokens: 0 },
+        model: 'anthropic:claude-haiku-4-5',
+        providerId: 'anthropic',
+        upstreamModelId,
+      } as ChatResult;
+    };
+    await runPhaseExtractAtoms(engine, {
+      _transcripts: [
+        { filePath: '/a.txt', content: 'a', contentHash: 'receipt-multi-a' },
+        { filePath: '/b.txt', content: 'b', contentHash: 'receipt-multi-b' },
+      ],
+      _pages: [],
+      _chat: chat as typeof import('../../src/core/ai/gateway.ts').chat,
+    });
+
+    const rows = await engine.executeRaw<{ frontmatter: Record<string, unknown> }>(
+      `SELECT frontmatter FROM pages WHERE type = 'extract_receipt'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].frontmatter.model_ids).toEqual(['codex:gpt-5.6-sol', 'other:gpt-5.6-sol']);
+    expect(rows[0].frontmatter.model_id).toBeUndefined();
   });
 
   test('dry-run counts but does NOT write', async () => {

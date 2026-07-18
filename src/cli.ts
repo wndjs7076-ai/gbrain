@@ -10,13 +10,15 @@ import { installSignalHandlers as installCleanupSignalHandlers } from './core/pr
 installCleanupSignalHandlers();
 
 import { readFileSync, existsSync, unlinkSync } from 'fs';
+import { randomUUID } from 'crypto';
 import { spawn } from 'child_process';
 import {
   readUpdateCache,
   isCacheFresh,
   readSnooze,
   isSnoozeActive,
-  resolveSelfUpgradeMode,
+  parseJustUpgradedBreadcrumb,
+  resolveEffectiveSelfUpgradeState,
   justUpgradedPath,
 } from './core/self-upgrade.ts';
 import { loadConfig, loadConfigFileOnly, loadConfigWithEngine, toEngineConfig, isThinClient } from './core/config.ts';
@@ -122,6 +124,75 @@ const STARTUP_HOOK_SKIP_COMMANDS = new Set([
   'upgrade', 'post-upgrade', 'check-update', 'self-upgrade',
 ]);
 
+type StartupProcessRole = 'direct-cli';
+export type ActorProcessRole = 'autopilot-parent' | 'minion-worker';
+export type ActorEntryEvidenceEmitter = (role: ActorProcessRole) => string;
+export const ACTOR_CORRELATION_ENV = 'GBRAIN_ACTOR_CORRELATION_ID';
+type StartupSelfUpgradeState =
+  | ReturnType<typeof resolveEffectiveSelfUpgradeState>
+  | { mode: 'unknown'; provenance: 'config_unreadable' };
+
+export function resolveStartupProcessRole(_args: readonly string[]): StartupProcessRole {
+  return 'direct-cli';
+}
+
+function resolveStartupSelfUpgradeState(): StartupSelfUpgradeState {
+  const envState = resolveEffectiveSelfUpgradeState(null);
+  if (envState.provenance === 'env') return envState;
+
+  try {
+    return resolveEffectiveSelfUpgradeState(loadConfigFileOnly());
+  } catch {
+    return { mode: 'unknown', provenance: 'config_unreadable' };
+  }
+}
+
+export function emitStartupEvidence(args: readonly string[]): void {
+  process.stderr.write(`${JSON.stringify({
+    event: 'gbrain.startup',
+    pid: process.pid,
+    process_role: resolveStartupProcessRole(args),
+    self_upgrade: resolveStartupSelfUpgradeState(),
+  })}\n`);
+}
+
+export interface ActorEvidenceRuntime {
+  env?: NodeJS.ProcessEnv;
+  pid?: number;
+  ppid?: number;
+  write?: (line: string) => void;
+  resolveSelfUpgradeState?: () => StartupSelfUpgradeState;
+}
+
+export function createActorEntryEvidenceEmitter(
+  runtime: ActorEvidenceRuntime = {},
+): ActorEntryEvidenceEmitter {
+  const env = runtime.env ?? process.env;
+  const write = runtime.write ?? ((line: string) => process.stderr.write(line));
+  const resolveSelfUpgrade = runtime.resolveSelfUpgradeState ?? resolveStartupSelfUpgradeState;
+
+  return (role) => {
+    const inheritedCorrelationId = role === 'minion-worker'
+      ? env[ACTOR_CORRELATION_ENV]
+      : undefined;
+    const correlationId = inheritedCorrelationId && /^[a-f0-9-]{36}$/i.test(inheritedCorrelationId)
+      ? inheritedCorrelationId
+      : randomUUID();
+
+    write(`${JSON.stringify({
+      event: 'gbrain.actor-entered',
+      pid: runtime.pid ?? process.pid,
+      ppid: runtime.ppid ?? process.ppid,
+      process_role: role,
+      correlation_id: correlationId,
+      self_upgrade: resolveSelfUpgrade(),
+    })}\n`);
+    return correlationId;
+  };
+}
+
+export const emitActorEntryEvidence = createActorEntryEvidenceEmitter();
+
 /**
  * Emit the self-upgrade marker on the hot path. CACHE-READ-ONLY: a statSync +
  * read, sub-ms. On a stale/missing cache it kicks a DETACHED, single-flighted
@@ -149,7 +220,7 @@ function maybeEmitUpdateMarker(command: string): void {
     try {
       const jpath = justUpgradedPath();
       if (existsSync(jpath)) {
-        const from = String(readFileSync(jpath, 'utf8')).trim();
+        const from = parseJustUpgradedBreadcrumb(String(readFileSync(jpath, 'utf8')));
         if (from) process.stderr.write(`JUST_UPGRADED ${from} ${VERSION}\n`);
         unlinkSync(jpath);
       }
@@ -158,7 +229,7 @@ function maybeEmitUpdateMarker(command: string): void {
     }
 
     const cfg = loadConfigFileOnly();
-    const mode = resolveSelfUpgradeMode(cfg);
+    const mode = resolveEffectiveSelfUpgradeState(cfg).mode;
     if (mode === 'off') return;
 
     const now = Date.now();
@@ -204,6 +275,7 @@ async function main() {
   const rawArgs = process.argv.slice(2);
   const { cliOpts, rest: args } = parseGlobalFlags(rawArgs);
   setCliOptions(cliOpts);
+  emitStartupEvidence(args);
 
   let command = args[0];
 
@@ -1643,7 +1715,7 @@ async function handleCliOnly(command: string, args: string[]) {
       }
       case 'jobs': {
         const { runJobs } = await import('./commands/jobs.ts');
-        await runJobs(engine, args);
+        await runJobs(engine, args, { emitActorEntryEvidence });
         break;
       }
       case 'agent': {
@@ -1683,7 +1755,7 @@ async function handleCliOnly(command: string, args: string[]) {
       }
       case 'autopilot': {
         const { runAutopilot } = await import('./commands/autopilot.ts');
-        await runAutopilot(engine, args);
+        await runAutopilot(engine, args, { emitActorEntryEvidence });
         return; // autopilot doesn't disconnect (long-running)
       }
       case 'graph-query': {

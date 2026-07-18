@@ -1441,3 +1441,27 @@ describe('BUG 4 — in-progress sync via live lock, not stale freshness', () => 
     expect(result.status).toBe('fail');
   });
 });
+describe('subagent capability strict contract', () => {
+  test('doctor reports the same strict-false verdict used by subagent submission', async () => {
+    const { PGLiteEngine } = await import('../src/core/pglite-engine.ts');
+    const { checkSubagentCapability } = await import('../src/commands/doctor.ts');
+    const { classifyCapabilities } = await import('../src/core/ai/capabilities.ts');
+    const { codex } = await import('../src/core/ai/recipes/codex.ts');
+    const engine = new PGLiteEngine();
+    const chat = codex.touchpoints.chat!;
+    const original = chat.supports_subagent_loop;
+    await engine.connect({});
+    await engine.initSchema();
+    chat.supports_subagent_loop = false;
+    await engine.setConfig('models.subagent', 'codex:gpt-5.6-sol');
+    try {
+      expect(classifyCapabilities('codex:gpt-5.6-sol')).toBe('unusable:no_subagent_loop');
+      const check = await checkSubagentCapability(engine);
+      expect(check.status).toBe('warn');
+      expect(check.message).toContain('not certified for the crash-resumable subagent loop');
+    } finally {
+      chat.supports_subagent_loop = original;
+      await engine.disconnect();
+    }
+  });
+});
