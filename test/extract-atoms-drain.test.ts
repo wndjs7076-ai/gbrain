@@ -44,9 +44,9 @@ describe('runExtractAtomsDrain (issue #1678)', () => {
   });
 
   it('stops at the wallclock window with remaining > 0', async () => {
-    // SYNC stepping clock: now() #1 sets deadline (0+100=100); the while-check
-    // then sees 50, 50 (two batches), then 999999 → past deadline → stop.
-    const times = [0, 50, 50, 999_999];
+    // Deadline checks now run before and after every count/batch, so remain
+    // below the deadline for both admissions and cross it after batch two.
+    const times = [0, 50, 50, 50, 50, 50, 999_999];
     let ti = 0;
     const now = () => times[Math.min(ti++, times.length - 1)];
     const result = await runExtractAtomsDrain(
@@ -108,6 +108,284 @@ describe('runExtractAtomsDrain (issue #1678)', () => {
     expect(result.stopped).toBe('max_batches');
     expect(batches).toBe(4);
   });
+  it('does not let a completed batch mask a window terminal', async () => {
+    const times = [0, 0, 0, 100];
+    let timeIndex = 0;
+    const finalized: Array<{ reason?: string; status: string }> = [];
+    const result = await runExtractAtomsDrain(
+      {
+        withLock: passThroughLock,
+        countRemaining: async () => 1,
+        runBatch: async () => ({ extracted: 1, skipped: 0, terminalReason: 'completed' }),
+        now: () => times[Math.min(timeIndex++, times.length - 1)],
+        finalize: async (facts) => { finalized.push({ reason: facts.terminalReason, status: facts.status }); },
+      },
+      { windowMs: 100 },
+    );
+    expect(result.stopped).toBe('window');
+    expect(result.terminalReason).toBe('deadline_cancelled');
+    expect(result.status).toBe('warn');
+    expect(finalized).toEqual([{ reason: 'deadline_cancelled', status: 'warn' }]);
+  });
+
+  it('does not let a completed batch mask a max-batches terminal', async () => {
+    const finalized: Array<{ reason?: string; status: string }> = [];
+    const result = await runExtractAtomsDrain(
+      {
+        withLock: passThroughLock,
+        countRemaining: async () => 1,
+        runBatch: async () => ({ extracted: 1, skipped: 0, terminalReason: 'completed' }),
+        now: () => 0,
+        finalize: async (facts) => { finalized.push({ reason: facts.terminalReason, status: facts.status }); },
+      },
+      { windowMs: 1_000, maxBatches: 1 },
+    );
+    expect(result.stopped).toBe('max_batches');
+    expect(result.terminalReason).toBe('max_batches');
+    expect(result.status).toBe('warn');
+    expect(finalized).toEqual([{ reason: 'max_batches', status: 'warn' }]);
+  });
+  it('disposes the deadline exactly once on a normal drained exit', async () => {
+    const controller = new AbortController();
+    let disposeCalls = 0;
+    const result = await runExtractAtomsDrain(
+      {
+        withLock: passThroughLock,
+        countRemaining: async () => 0,
+        runBatch: async () => ({ extracted: 1, skipped: 0 }),
+        now: () => 0,
+        createDeadline: () => ({
+          signal: controller.signal,
+          dispose: () => { disposeCalls++; },
+        }),
+      },
+      { windowMs: 100 },
+    );
+    expect(result.stopped).toBe('drained');
+    expect(disposeCalls).toBe(1);
+  });
+  it('stops at a manual deadline after count without admitting a batch', async () => {
+    const controller = new AbortController();
+    let disposeCalls = 0;
+    let batches = 0;
+    const result = await runExtractAtomsDrain(
+      {
+        withLock: passThroughLock,
+        countRemaining: async () => {
+          controller.abort();
+          return 5;
+        },
+        runBatch: async () => { batches++; return { extracted: 1, skipped: 0 }; },
+        now: () => 0,
+        createDeadline: () => ({
+          signal: controller.signal,
+          dispose: () => { disposeCalls++; },
+        }),
+      },
+      { windowMs: 100 },
+    );
+    expect(result.stopped).toBe('window');
+    expect(batches).toBe(0);
+    expect(disposeCalls).toBe(1);
+  });
+
+  it('stops after an aborted batch without admitting another static-clock batch', async () => {
+    const controller = new AbortController();
+    let batches = 0;
+    const result = await runExtractAtomsDrain(
+      {
+        withLock: passThroughLock,
+        countRemaining: async () => 5,
+        runBatch: async (signal) => {
+          batches++;
+          expect(signal).not.toBe(controller.signal);
+          expect(signal.aborted).toBe(false);
+          controller.abort();
+          return { extracted: 1, skipped: 0 };
+        },
+        now: () => 0,
+        createDeadline: () => ({ signal: controller.signal, dispose: () => {} }),
+      },
+      { windowMs: 100 },
+    );
+    expect(result.stopped).toBe('window');
+    expect(batches).toBe(1);
+  });
+
+  it('gives a deadline precedence over no-progress and a final zero count', async () => {
+    const controller = new AbortController();
+    const result = await runExtractAtomsDrain(
+      {
+        withLock: passThroughLock,
+        countRemaining: seq([5, 0]),
+        runBatch: async () => {
+          controller.abort();
+          return { extracted: 0, skipped: 0 };
+        },
+        now: () => 0,
+        createDeadline: () => ({ signal: controller.signal, dispose: () => {} }),
+      },
+      { windowMs: 100 },
+    );
+    expect(result.stopped).toBe('window');
+    expect(result.remaining).toBe(0);
+  });
+  it('distinguishes a caller abort from the drain deadline', async () => {
+    const caller = new AbortController();
+    caller.abort(new DOMException('Minion cancelled', 'AbortError'));
+    const result = await runExtractAtomsDrain(
+      {
+        withLock: passThroughLock,
+        countRemaining: async () => 5,
+        runBatch: async () => ({ extracted: 1, skipped: 0 }),
+        now: () => 0,
+      },
+      { windowMs: 1_000, abortSignal: caller.signal },
+    );
+    expect(result.stopped).toBe('aborted');
+    expect(result.status).toBe('warn');
+    expect(result.batches).toBe(0);
+  });
+
+  it('preserves an item failure for a drained batch', async () => {
+    const result = await runExtractAtomsDrain(
+      {
+        withLock: passThroughLock,
+        countRemaining: seq([1, 0]),
+        runBatch: async () => ({
+          extracted: 1,
+          skipped: 0,
+          estimatedSpendUsd: 0.001,
+          terminalReason: 'item_failure',
+          modelIds: ['anthropic:haiku'],
+        }),
+        now: () => 0,
+      },
+      { windowMs: 1_000 },
+    );
+    expect(result.status).toBe('warn');
+    expect(result.terminalReason).toBe('item_failure');
+    expect(result.estimatedSpendUsd).toBe(0.001);
+    expect(result.modelIds).toEqual(['anthropic:haiku']);
+  });
+
+  it('disposes the deadline exactly once when the loop throws', async () => {
+    const controller = new AbortController();
+    let disposeCalls = 0;
+    await expect(
+      runExtractAtomsDrain(
+        {
+          withLock: passThroughLock,
+          countRemaining: async () => { throw new Error('count failed'); },
+          runBatch: async () => ({ extracted: 1, skipped: 0 }),
+          now: () => 0,
+          createDeadline: () => ({
+            signal: controller.signal,
+            dispose: () => { disposeCalls++; },
+          }),
+        },
+        { windowMs: 100 },
+      ),
+    ).rejects.toThrow('count failed');
+    expect(disposeCalls).toBe(1);
+  });
+});
+describe('drain terminal finalizer ownership', () => {
+  function lockedDeps(overrides: Partial<ExtractAtomsDrainDeps> = {}) {
+    let lockHeld = false;
+    const finalizerCalls: Array<{ lockHeld: boolean; reason?: string; batches: number }> = [];
+    return {
+      finalizerCalls,
+      deps: {
+        withLock: async (work) => {
+          lockHeld = true;
+          try { return await work(); } finally { lockHeld = false; }
+        },
+        countRemaining: async () => 0,
+        runBatch: async () => ({ extracted: 1, skipped: 0 }),
+        now: () => 0,
+        finalize: async (facts) => {
+          finalizerCalls.push({ lockHeld, reason: facts.terminalReason, batches: facts.batches });
+        },
+        ...overrides,
+      } satisfies ExtractAtomsDrainDeps,
+    };
+  }
+
+  it('finalizes once inside the lock for a zero-batch drain', async () => {
+    const { deps, finalizerCalls } = lockedDeps();
+    await runExtractAtomsDrain(deps, { windowMs: 100 });
+    expect(finalizerCalls).toEqual([{ lockHeld: true, reason: 'no_work', batches: 0 }]);
+  });
+
+  it('finalizes once inside the lock after multiple batches', async () => {
+    const { deps, finalizerCalls } = lockedDeps({ countRemaining: seq([2, 1, 0]) });
+    await runExtractAtomsDrain(deps, { windowMs: 100 });
+    expect(finalizerCalls).toEqual([{ lockHeld: true, reason: 'completed', batches: 2 }]);
+  });
+
+  it('finalizes deadline and caller-abort terminals once inside the lock', async () => {
+    const deadline = new AbortController();
+    const deadlineCase = lockedDeps({
+      countRemaining: async () => { deadline.abort(); return 1; },
+      createDeadline: () => ({ signal: deadline.signal, dispose: () => {} }),
+    });
+    await runExtractAtomsDrain(deadlineCase.deps, { windowMs: 100 });
+    expect(deadlineCase.finalizerCalls).toEqual([{ lockHeld: true, reason: 'deadline_cancelled', batches: 0 }]);
+
+    const caller = new AbortController();
+    caller.abort();
+    const abortCase = lockedDeps();
+    await runExtractAtomsDrain(abortCase.deps, { windowMs: 100, abortSignal: caller.signal });
+    expect(abortCase.finalizerCalls).toEqual([{ lockHeld: true, reason: 'aborted', batches: 0 }]);
+  });
+
+  it('finalizes once before rethrowing a loop exception', async () => {
+    let finalizerCalls = 0;
+    const { deps } = lockedDeps({
+      countRemaining: async () => { throw new Error('count failed'); },
+      finalize: async () => {
+        finalizerCalls++;
+        throw new Error('receipt unavailable');
+      },
+    });
+    await expect(runExtractAtomsDrain(deps, { windowMs: 100 })).rejects.toThrow('count failed');
+    expect(finalizerCalls).toBe(1);
+  });
+
+  it('turns finalizer failure into warn without retrying', async () => {
+    let calls = 0;
+    const { deps } = lockedDeps({
+      finalize: async () => {
+        calls++;
+        throw new Error('receipt unavailable');
+      },
+    });
+    const result = await runExtractAtomsDrain(deps, { windowMs: 100 });
+    expect(calls).toBe(1);
+    expect(result.status).toBe('warn');
+    expect(result.receiptWriteError).toBe('receipt unavailable');
+  });
+  it('reports a receipt-only finalization failure without a rollup error', async () => {
+    const { deps } = lockedDeps({
+      finalize: async () => ({ receiptWriteError: 'receipt unavailable' }),
+    });
+    const result = await runExtractAtomsDrain(deps, { windowMs: 100 });
+    expect(result.status).toBe('warn');
+    expect(result.receiptWriteError).toBe('receipt unavailable');
+    expect(result.rollupWriteError).toBeUndefined();
+  });
+
+  it('reports a rollup-only finalization failure without a receipt error', async () => {
+    const { deps } = lockedDeps({
+      finalize: async () => ({ rollupWriteError: 'rollup unavailable' }),
+    });
+    const result = await runExtractAtomsDrain(deps, { windowMs: 100 });
+    expect(result.status).toBe('warn');
+    expect(result.rollupWriteError).toBe('rollup unavailable');
+    expect(result.receiptWriteError).toBeUndefined();
+    expect(result.receiptWriteFailed).toBe(false);
+  });
 });
 
 // #1685 GAP D (CODEX #1) — the auto-drain Minion job burns Haiku, so it must be
@@ -132,5 +410,14 @@ describe('shared wiring helper holds the cycle lock (5A)', () => {
     expect(src).toContain('runExtractAtomsDrainForSource');
     expect(src).toContain('cycleLockIdFor(opts.sourceId)');
     expect(src).toContain('withRefreshingLock(engine, lockId');
+  });
+});
+describe('extract-atoms-drain Minion cancellation wiring', () => {
+  const src = readFileSync(
+    join(import.meta.dir, '../src/commands/jobs.ts'),
+    'utf8',
+  );
+  it('threads the job AbortSignal into the shared drain helper', () => {
+    expect(src).toContain('abortSignal: job.signal');
   });
 });

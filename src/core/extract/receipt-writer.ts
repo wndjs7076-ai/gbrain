@@ -78,6 +78,10 @@ export interface ExtractReceiptInput {
   eval_pass?: boolean;
   /** Eval gate score (optional; companion to eval_pass). */
   eval_score?: number;
+  /** Terminal phase status (optional; supplied by phase-owned receipts). */
+  terminal_status?: string;
+  /** Truthful terminal outcome reason (optional; supplied by phase-owned receipts). */
+  terminal_reason?: string;
   /** Human-readable summary line (1-2 sentences). */
   summary?: string;
 }
@@ -156,6 +160,12 @@ function buildReceiptBody(input: ExtractReceiptInput): string {
       : '';
     lines.push(`Eval gate: **${verdict}**${score}`);
   }
+  if (input.terminal_status) {
+    lines.push(`Terminal status: **${input.terminal_status}**`);
+  }
+  if (input.terminal_reason) {
+    lines.push(`Terminal reason: \`${input.terminal_reason}\``);
+  }
   return lines.join('\n') + '\n';
 }
 
@@ -181,6 +191,8 @@ function buildReceiptFrontmatter(input: ExtractReceiptInput): Record<string, unk
   if (modelIds) fm.model_ids = modelIds;
   if (typeof input.eval_pass === 'boolean') fm.eval_pass = input.eval_pass;
   if (typeof input.eval_score === 'number') fm.eval_score = input.eval_score;
+  if (input.terminal_status) fm.terminal_status = input.terminal_status;
+  if (input.terminal_reason) fm.terminal_reason = input.terminal_reason;
   return fm;
 }
 

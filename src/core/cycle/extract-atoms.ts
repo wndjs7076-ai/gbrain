@@ -48,7 +48,7 @@ import type { BrainEngine } from '../engine.ts';
 import type { PhaseResult } from '../cycle.ts';
 import type { GBrainConfig } from '../config.ts';
 import type { ProgressReporter } from '../progress.ts';
-import { chat as gatewayChat } from '../ai/gateway.ts';
+import { chat as gatewayChat, type ChatResult } from '../ai/gateway.ts';
 import { writeReceipt } from '../extract/receipt-writer.ts';
 import { upsertExtractRollup } from '../extract/rollup-writer.ts';
 
@@ -127,6 +127,12 @@ export interface ExtractAtomsOpts {
    * `heartbeat()` on the passed reporter.
    */
   progress?: ProgressReporter;
+  /** Optional drain-lifetime cancellation signal for in-flight gateway chat. */
+  abortSignal?: AbortSignal;
+  /** Stable operation id supplied by a drain; otherwise generated per standalone phase. */
+  runId?: string;
+  /** A drain owns terminal receipt and rollup finalization across its batches. */
+  suppressTerminalReceipt?: boolean;
 }
 
 interface ExtractedAtom {
@@ -354,6 +360,7 @@ export async function runPhaseExtractAtoms(
   opts: ExtractAtomsOpts = {},
 ): Promise<PhaseResult> {
   const sourceId = opts.sourceId ?? 'default';
+  const runId = opts.runId ?? `${crypto.randomUUID().replace(/-/g, '')}-atoms-${sourceId.slice(0, 4)}`;
   const chat = opts._chat ?? gatewayChat;
 
   // 1a. Get transcripts (test seam OR production discovery).
@@ -440,9 +447,29 @@ export async function runPhaseExtractAtoms(
 
   // Phase-level no-op: nothing to extract today.
   if (work.length === 0 && transcripts.length === 0 && pages.length === 0) {
+    let receiptWriteError: string | undefined;
+    if (!opts.dryRun && !opts.suppressTerminalReceipt) {
+      try {
+        await writeReceipt(engine, {
+          kind: 'atoms',
+          source_id: sourceId,
+          run_id: runId,
+          round: 'single',
+          extracted_at: new Date().toISOString(),
+          total_rows: 0,
+          cost_usd: 0,
+          terminal_status: 'skipped',
+          terminal_reason: 'no_work',
+          summary: 'No transcripts or pages to process. Estimated spend: $0.0000.',
+        });
+      } catch (err) {
+        receiptWriteError = err instanceof Error ? err.message : String(err);
+        console.error(`[extract_atoms] receipt write failed: ${receiptWriteError}`);
+      }
+    }
     return {
       phase: 'extract_atoms',
-      status: 'skipped',
+      status: receiptWriteError === undefined ? 'skipped' : 'warn',
       duration_ms: 0,
       summary: 'extract_atoms: no transcripts or pages to process',
       details: {
@@ -459,6 +486,10 @@ export async function runPhaseExtractAtoms(
         estimated_spend_usd: 0,
         budget_usd: DEFAULT_BUDGET_USD,
         dry_run: opts.dryRun ?? false,
+        ...(receiptWriteError !== undefined && {
+          receipt_write_failed: true,
+          receipt_write_error: receiptWriteError,
+        }),
       },
     };
   }
@@ -474,6 +505,7 @@ export async function runPhaseExtractAtoms(
   const budgetCap = DEFAULT_BUDGET_USD;
   const responseModelIds = new Set<string>();
   let hasCompleteResponseModelIdentity = true;
+  let cancellationReason: 'deadline_cancelled' | 'aborted' | undefined;
 
   // v0.41.19.0 (T3): throttled yield helper. Fires `opts.yieldDuringPhase`
   // every 30s. Cycle.ts threads `buildYieldDuringPhase(lock, outer)` so
@@ -500,6 +532,10 @@ export async function runPhaseExtractAtoms(
 
   for (const item of work) {
     await maybeYield();
+    if (opts.abortSignal?.aborted) {
+      cancellationReason = isDeadlineAbort(opts.abortSignal) ? 'deadline_cancelled' : 'aborted';
+      break;
+    }
     if (estimatedSpendUsd >= budgetCap) {
       if (item.kind === 'transcript') transcriptsSkipped++;
       else pagesSkipped++;
@@ -507,8 +543,9 @@ export async function runPhaseExtractAtoms(
     }
 
     const originLabel = item.kind === 'transcript' ? item.filePath : item.slug;
+    let result: ChatResult;
     try {
-      const result = await chat({
+      result = await chat({
         system: EXTRACT_PROMPT,
         messages: [
           {
@@ -517,7 +554,21 @@ export async function runPhaseExtractAtoms(
           },
         ],
         maxTokens: 2000,
+        abortSignal: opts.abortSignal,
       });
+    } catch (err) {
+      if (opts.abortSignal?.aborted) {
+        cancellationReason = isDeadlineAbort(opts.abortSignal) ? 'deadline_cancelled' : 'aborted';
+        break;
+      }
+      failures.push({
+        source: originLabel,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      continue;
+    }
+
+    try {
       // Post-await yield: closes the "long LLM call past TTL" hazard
       // codex flagged. The 30s throttle inside maybeYield bounds the
       // actual refresh rate so this is cheap when calls are fast.
@@ -537,68 +588,78 @@ export async function runPhaseExtractAtoms(
       if (atoms.length === 0) {
         if (item.kind === 'transcript') transcriptsProcessed++;
         else pagesProcessed++;
-        continue;
-      }
-
-      if (!opts.dryRun) {
-        for (const atom of atoms) {
-          const slug = `atoms/${todayDate()}/${slugify(atom.title)}`;
-          const originFrontmatter =
-            item.kind === 'transcript'
-              ? { source_path: item.filePath }
-              : { source_slug: item.slug };
-          // v0.41.2.1 D9 #1 — thread sourceId through every putPage so
-          // atoms land in the source we discovered them from. Pre-fix
-          // the third arg was missing and atoms always wrote to 'default'.
-          await engine.putPage(
-            slug,
-            {
-              title: atom.title,
-              type: 'atom',
-              compiled_truth: atom.body,
-              frontmatter: {
-                type: 'atom',
-                atom_type: atom.atom_type,
-                ...originFrontmatter,
-                source_hash: item.contentHash.slice(0, 16),
-                ...(atom.source_quote && { source_quote: atom.source_quote }),
-                ...(atom.lesson && { lesson: atom.lesson }),
-                ...(atom.virality_score !== undefined && { virality_score: atom.virality_score }),
-                ...(atom.emotional_register && { emotional_register: atom.emotional_register }),
-                extracted_at: new Date().toISOString(),
-                extracted_by: 'extract_atoms-v0.41.2.1',
-              },
-              timeline: '',
-            },
-            { sourceId },
-          );
-          totalAtomsExtracted++;
-        }
       } else {
-        totalAtomsExtracted += atoms.length; // count for dry-run reporting
+        if (!opts.dryRun) {
+          for (const atom of atoms) {
+            const slug = `atoms/${todayDate()}/${slugify(atom.title)}`;
+            const originFrontmatter =
+              item.kind === 'transcript'
+                ? { source_path: item.filePath }
+                : { source_slug: item.slug };
+            // v0.41.2.1 D9 #1 — thread sourceId through every putPage so
+            // atoms land in the source we discovered them from. Pre-fix
+            // the third arg was missing and atoms always wrote to 'default'.
+            await engine.putPage(
+              slug,
+              {
+                title: atom.title,
+                type: 'atom',
+                compiled_truth: atom.body,
+                frontmatter: {
+                  type: 'atom',
+                  atom_type: atom.atom_type,
+                  ...originFrontmatter,
+                  source_hash: item.contentHash.slice(0, 16),
+                  ...(atom.source_quote && { source_quote: atom.source_quote }),
+                  ...(atom.lesson && { lesson: atom.lesson }),
+                  ...(atom.virality_score !== undefined && { virality_score: atom.virality_score }),
+                  ...(atom.emotional_register && { emotional_register: atom.emotional_register }),
+                  extracted_at: new Date().toISOString(),
+                  extracted_by: 'extract_atoms-v0.41.2.1',
+                },
+                timeline: '',
+              },
+              { sourceId },
+            );
+            totalAtomsExtracted++;
+          }
+        } else {
+          totalAtomsExtracted += atoms.length; // count for dry-run reporting
+        }
+        if (item.kind === 'transcript') transcriptsProcessed++;
+        else pagesProcessed++;
+        // v0.41.19.0 (T4): one tick per processed item, with a count note.
+        // Reporter rate-limits to ~1 line/sec; safe to tick every iter.
+        opts.progress?.tick(1, `${totalAtomsExtracted} atoms / ${duplicatesSkipped} skipped`);
       }
-      if (item.kind === 'transcript') transcriptsProcessed++;
-      else pagesProcessed++;
-      // v0.41.19.0 (T4): one tick per processed item, with a count note.
-      // Reporter rate-limits to ~1 line/sec; safe to tick every iter.
-      opts.progress?.tick(1, `${totalAtomsExtracted} atoms / ${duplicatesSkipped} skipped`);
     } catch (err) {
       failures.push({
         source: originLabel,
         error: err instanceof Error ? err.message : String(err),
       });
     }
+
+    if (opts.abortSignal?.aborted) {
+      cancellationReason = isDeadlineAbort(opts.abortSignal) ? 'deadline_cancelled' : 'aborted';
+      break;
+    }
   }
 
-  // v0.42 Wave B2: write extract receipt + rollup row when the phase
-  // actually extracted atoms. Both are best-effort per F-OUT-19 —
-  // audit-trail / search-visibility surfaces don't block the phase result.
-  if (!opts.dryRun && totalAtomsExtracted > 0) {
-    const runId = `atoms-${Date.now().toString(36)}-${sourceId.slice(0, 4)}`;
-    const modelIds = hasCompleteResponseModelIdentity && responseModelIds.size > 0
-      ? [...responseModelIds].sort()
-      : undefined;
-    const modelId = modelIds?.length === 1 ? modelIds[0] : undefined;
+  // Write exactly one terminal receipt. A failed receipt does not undo committed
+  // atoms or rollup accounting, but it must make the caller-visible result warn.
+  const terminalStatus = failures.length > 0 || cancellationReason !== undefined ? 'warn' : 'ok';
+  const terminalReason = cancellationReason
+    ?? (failures.length > 0
+      ? 'item_failure'
+      : totalAtomsExtracted === 0
+        ? 'no_progress'
+        : 'completed');
+  const modelIds = hasCompleteResponseModelIdentity && responseModelIds.size > 0
+    ? [...responseModelIds].sort()
+    : undefined;
+  const modelId = modelIds?.length === 1 ? modelIds[0] : undefined;
+  let receiptWriteError: string | undefined;
+  if (!opts.dryRun && !opts.suppressTerminalReceipt) {
     try {
       await writeReceipt(engine, {
         kind: 'atoms',
@@ -610,33 +671,39 @@ export async function runPhaseExtractAtoms(
         cost_usd: estimatedSpendUsd,
         ...(modelIds && { model_ids: modelIds }),
         ...(modelId && { model_id: modelId }),
+        terminal_status: terminalStatus,
+        terminal_reason: terminalReason,
         summary:
           `Extracted ${totalAtomsExtracted} atoms from ` +
-          `${transcriptsProcessed} transcripts + ${pagesProcessed} pages.`,
+          `${transcriptsProcessed} transcripts + ${pagesProcessed} pages. ` +
+          `Estimated spend: $${estimatedSpendUsd.toFixed(4)}.`,
       });
     } catch (err) {
-      console.error(`[extract_atoms] receipt write failed: ${(err as Error).message}`);
+      receiptWriteError = err instanceof Error ? err.message : String(err);
+      console.error(`[extract_atoms] receipt write failed: ${receiptWriteError}`);
     }
   }
-  if (!opts.dryRun) {
+  if (!opts.dryRun && !opts.suppressTerminalReceipt) {
     await upsertExtractRollup(engine, {
       kind: 'atoms',
       source_id: sourceId,
       cost_delta: estimatedSpendUsd,
-      round_completed_delta: failures.length === 0 ? 1 : 0,
-      halt_delta: failures.length > 0 ? 1 : 0,
+      round_completed_delta: failures.length === 0 && cancellationReason === undefined ? 1 : 0,
+      halt_delta: failures.length > 0 || cancellationReason !== undefined ? 1 : 0,
     });
   }
 
   return {
     phase: 'extract_atoms',
-    status: failures.length > 0 ? 'warn' : 'ok',
+    status: failures.length > 0 || cancellationReason !== undefined || receiptWriteError !== undefined ? 'warn' : 'ok',
     duration_ms: 0,
     summary:
       `extract_atoms: ${totalAtomsExtracted} atoms from ` +
       `${transcriptsProcessed}/${transcripts.length} transcripts + ` +
       `${pagesProcessed}/${pages.length} pages` +
       (failures.length > 0 ? ` (${failures.length} failed)` : '') +
+      (cancellationReason === 'deadline_cancelled' ? ' (deadline cancelled)' : '') +
+      (cancellationReason === 'aborted' ? ' (aborted)' : '') +
       (transcriptsSkipped + pagesSkipped > 0
         ? ` (${transcriptsSkipped + pagesSkipped} budget-skipped)`
         : ''),
@@ -648,14 +715,30 @@ export async function runPhaseExtractAtoms(
       pages_processed: pagesProcessed,
       pages_total: pages.length,
       pages_skipped_budget: pagesSkipped,
+      reason: terminalReason,
       duplicates_skipped: duplicatesSkipped,
       failures,
       estimated_spend_usd: estimatedSpendUsd,
       budget_usd: budgetCap,
       source_id: sourceId,
       dry_run: opts.dryRun ?? false,
+      run_id: runId,
+      model_ids: modelIds,
+      model_identity_complete: hasCompleteResponseModelIdentity,
+      terminal_status: terminalStatus,
+      deadline_cancelled: cancellationReason === 'deadline_cancelled',
+      aborted: cancellationReason === 'aborted',
+      ...(receiptWriteError !== undefined && {
+        receipt_write_failed: true,
+        receipt_write_error: receiptWriteError,
+      }),
     },
   };
+}
+function isDeadlineAbort(signal: AbortSignal | undefined): boolean {
+  return typeof signal?.reason === 'object'
+    && signal.reason !== null
+    && (signal.reason as { name?: unknown }).name === 'TimeoutError';
 }
 
 /**

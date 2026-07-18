@@ -24,6 +24,11 @@
 
 import type { BrainEngine } from '../engine.ts';
 
+export interface ExtractAtomsDrainDeadline {
+  signal: AbortSignal;
+  dispose(): void;
+}
+
 export interface ExtractAtomsDrainDeps {
   /**
    * Run the loop body while holding the cycle lock. Implemented by the caller
@@ -33,14 +38,32 @@ export interface ExtractAtomsDrainDeps {
    * routine cycle's skip contract.
    */
   withLock: <T>(work: () => Promise<T>) => Promise<T>;
-  /** Process one bounded batch (rediscovers eligibility). Returns counts. */
-  runBatch: () => Promise<{ extracted: number; skipped: number }>;
+  /** Process one bounded batch (rediscovers eligibility), returning committed facts. */
+  runBatch: (abortSignal: AbortSignal) => Promise<ExtractAtomsDrainBatchResult>;
   /** Count remaining eligible-but-unextracted pages, or null on query error. */
   countRemaining: () => Promise<number | null>;
   /** Injectable clock. Production: Date.now. */
   now: () => number;
+  /** Injectable, drain-lifetime absolute deadline signal factory. */
+  createDeadline?: (deadline: number) => ExtractAtomsDrainDeadline;
   /** Optional progress sink (one line per batch). */
   onBatch?: (info: { batch: number; extracted: number; remaining: number | null }) => void;
+  /**
+   * Performs the single aggregate terminal write while the drain lock is held.
+   * Returning a write error marks the result warn; throwing never masks loop errors.
+   */
+  finalize?: (facts: ExtractAtomsDrainResult) => Promise<{
+    receiptWriteError?: string;
+    rollupWriteError?: string;
+  } | void>;
+}
+export interface ExtractAtomsDrainBatchResult {
+  extracted: number;
+  skipped: number;
+  estimatedSpendUsd?: number;
+  modelIds?: string[];
+  modelIdentityComplete?: boolean;
+  terminalReason?: string;
 }
 
 export interface ExtractAtomsDrainOpts {
@@ -48,19 +71,28 @@ export interface ExtractAtomsDrainOpts {
   windowMs: number;
   /** Hard cap on batches (belt-and-suspenders against a 0-progress loop). Default 1000. */
   maxBatches?: number;
+  /** Optional caller cancellation. Deadline and caller cancellation remain distinct. */
+  abortSignal?: AbortSignal;
 }
 
 export interface ExtractAtomsDrainResult {
   phase: 'extract_atoms';
-  status: 'ok';
+  status: 'ok' | 'warn' | 'skipped';
   extracted: number;
   skipped: number;
   /** Eligible pages still pending after the window. null if the count errored. */
   remaining: number | null;
   /** Batches actually processed. */
   batches: number;
-  /** Why the loop stopped: drained | window | no_progress | max_batches. */
-  stopped: 'drained' | 'window' | 'no_progress' | 'max_batches';
+  /** Why the loop stopped: drained | window | no_progress | max_batches | aborted. */
+  stopped: 'drained' | 'window' | 'no_progress' | 'max_batches' | 'aborted';
+  estimatedSpendUsd: number;
+  modelIds?: string[];
+  modelIdentityComplete: boolean;
+  receiptWriteFailed: boolean;
+  terminalReason?: string;
+  receiptWriteError?: string;
+  rollupWriteError?: string;
 }
 
 export async function runExtractAtomsDrain(
@@ -70,34 +102,135 @@ export async function runExtractAtomsDrain(
   const maxBatches = opts.maxBatches ?? 1000;
   return deps.withLock(async () => {
     const deadline = deps.now() + opts.windowMs;
+    const deadlineHandle = (deps.createDeadline ?? createDeadline)(deadline);
+    const signal = composeAbortSignals(deadlineHandle.signal, opts.abortSignal);
     let extracted = 0;
     let skipped = 0;
     let batches = 0;
+    let estimatedSpendUsd = 0;
+    let receiptWriteFailed = false;
+    let modelIdentityComplete = true;
+    const modelIds = new Set<string>();
+    let itemFailure = false;
+    let loopFailed = false;
     let stopped: ExtractAtomsDrainResult['stopped'] = 'window';
+    let remaining: number | null = null;
+    const cancellationStopped = () => {
+      if (deadlineHandle.signal.aborted) return 'window' as const;
+      if (opts.abortSignal?.aborted) return 'aborted' as const;
+      return undefined;
+    };
+    const facts = (): ExtractAtomsDrainResult => {
+      const reason = loopFailed ? 'exception'
+        : stopped === 'aborted' ? 'aborted' : stopped === 'window' ? 'deadline_cancelled'
+          : stopped === 'no_progress' ? 'no_progress' : stopped === 'max_batches' ? 'max_batches'
+            : stopped === 'drained' ? (itemFailure ? 'item_failure' : extracted === 0 ? 'no_work' : 'completed')
+              : 'exception';
+      const status = receiptWriteFailed || itemFailure || stopped !== 'drained'
+        || reason === 'item_failure' || reason === 'exception'
+        ? 'warn' : reason === 'no_work' ? 'skipped' : 'ok';
+      return {
+        phase: 'extract_atoms', status, extracted, skipped, remaining, batches, stopped,
+        estimatedSpendUsd, modelIds: modelIdentityComplete && modelIds.size > 0 ? [...modelIds].sort() : undefined,
+        modelIdentityComplete, receiptWriteFailed, terminalReason: reason,
+      };
+    };
+    const finalize = async (loopError?: unknown): Promise<ExtractAtomsDrainResult> => {
+      const result = facts();
+      if (!deps.finalize) return result;
+      try {
+        const outcome = await deps.finalize(result);
+        if (outcome?.rollupWriteError !== undefined) {
+          result.rollupWriteError = outcome.rollupWriteError;
+          result.status = 'warn';
+        }
+        if (outcome?.receiptWriteError !== undefined) {
+          result.receiptWriteFailed = true;
+          result.receiptWriteError = outcome.receiptWriteError;
+          result.status = 'warn';
+        }
+      } catch (error) {
+        if (loopError !== undefined) return result;
+        result.receiptWriteFailed = true;
+        result.receiptWriteError = error instanceof Error ? error.message : String(error);
+        result.status = 'warn';
+      }
+      return result;
+    };
 
-    while (deps.now() < deadline) {
-      if (batches >= maxBatches) { stopped = 'max_batches'; break; }
-
-      const before = await deps.countRemaining();
-      if (before === 0) { stopped = 'drained'; break; }
-
-      const r = await deps.runBatch();
-      extracted += r.extracted;
-      skipped += r.skipped;
-      batches++;
-      deps.onBatch?.({ batch: batches, extracted: r.extracted, remaining: before });
-
-      // Stop if a batch made zero forward progress — extraction is failing or
-      // everything left is ineligible (e.g. all skipped). Prevents a hot loop
-      // that spends budget without draining.
-      if (r.extracted === 0 && r.skipped === 0) { stopped = 'no_progress'; break; }
+    try {
+      try {
+        while (true) {
+          const cancelled = cancellationStopped();
+          if (cancelled) { stopped = cancelled; break; }
+          if (deps.now() >= deadline) { stopped = 'window'; break; }
+          if (batches >= maxBatches) { stopped = 'max_batches'; break; }
+          const before = await deps.countRemaining();
+          const cancelledAfterCount = cancellationStopped();
+          if (cancelledAfterCount) { stopped = cancelledAfterCount; break; }
+          if (deps.now() >= deadline) { stopped = 'window'; break; }
+          if (before === 0) { stopped = 'drained'; break; }
+          const r = await deps.runBatch(signal);
+          extracted += r.extracted;
+          skipped += r.skipped;
+          estimatedSpendUsd += r.estimatedSpendUsd ?? 0;
+          modelIdentityComplete &&= r.modelIdentityComplete !== false;
+          for (const modelId of r.modelIds ?? []) modelIds.add(modelId);
+          itemFailure ||= r.terminalReason === 'item_failure';
+          batches++;
+          deps.onBatch?.({ batch: batches, extracted: r.extracted, remaining: before });
+          const cancelledAfterBatch = cancellationStopped();
+          if (cancelledAfterBatch) { stopped = cancelledAfterBatch; break; }
+          if (deps.now() >= deadline) { stopped = 'window'; break; }
+          if (r.extracted === 0 && r.skipped === 0) { stopped = 'no_progress'; break; }
+        }
+        remaining = await deps.countRemaining();
+        const cancelled = cancellationStopped();
+        if (cancelled) stopped = cancelled;
+        else if (deps.now() >= deadline) stopped = 'window';
+        else if (remaining === 0) stopped = 'drained';
+        return await finalize();
+      } catch (error) {
+        loopFailed = true;
+        await finalize(error);
+        throw error;
+      }
+    } finally {
+      signal.dispose();
+      deadlineHandle.dispose();
     }
-
-    const remaining = await deps.countRemaining();
-    if (remaining === 0) stopped = 'drained';
-    return { phase: 'extract_atoms', status: 'ok', extracted, skipped, remaining, batches, stopped };
   });
 }
+
+function createDeadline(deadline: number): ExtractAtomsDrainDeadline {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new DOMException('Extract atoms drain deadline exceeded', 'TimeoutError')),
+    Math.max(0, deadline - Date.now()),
+  );
+  return {
+    signal: controller.signal,
+    dispose: () => clearTimeout(timer),
+  };
+}
+function composeAbortSignals(deadlineSignal: AbortSignal, callerSignal?: AbortSignal): AbortSignal & { dispose(): void } {
+  const controller = new AbortController();
+  const abortDeadline = () => controller.abort(deadlineSignal.reason);
+  const abortCaller = () => controller.abort(callerSignal?.reason);
+  if (callerSignal?.aborted) abortCaller();
+  else if (deadlineSignal.aborted) abortDeadline();
+  else {
+    deadlineSignal.addEventListener('abort', abortDeadline, { once: true });
+    callerSignal?.addEventListener('abort', abortCaller, { once: true });
+  }
+  return Object.assign(controller.signal, {
+    dispose: () => {
+      deadlineSignal.removeEventListener('abort', abortDeadline);
+      callerSignal?.removeEventListener('abort', abortCaller);
+    },
+  });
+}
+
 
 // ─── Shared wiring helper (v0.42.x #1685 DECISION 5A) ──────────────────────
 //
@@ -134,6 +267,8 @@ export interface DrainForSourceOpts {
   maxBatches?: number;
   /** Optional per-batch progress sink (stderr line in dream; job progress in the handler). */
   onBatch?: ExtractAtomsDrainDeps['onBatch'];
+  /** Optional caller cancellation, threaded from the Minion job. */
+  abortSignal?: AbortSignal;
 }
 
 export async function runExtractAtomsDrainForSource(
@@ -146,26 +281,63 @@ export async function runExtractAtomsDrainForSource(
 
   const extractionSourceId = opts.sourceId ?? 'default';
   const lockId = cycleLockIdFor(opts.sourceId);
+  const runId = `${crypto.randomUUID().replace(/-/g, '')}-atoms-drain`;
+  const { writeReceipt } = await import('../extract/receipt-writer.ts');
+  const { upsertExtractRollup } = await import('../extract/rollup-writer.ts');
 
   return runExtractAtomsDrain(
     {
       withLock: (work) => withRefreshingLock(engine, lockId, work, { ttlMinutes: 5 }),
-      runBatch: async () => {
+      runBatch: async (abortSignal) => {
         const r = await runPhaseExtractAtoms(engine, {
-          sourceId: extractionSourceId,
-          dryRun: false,
-          brainDir: opts.brainDir,
+          sourceId: extractionSourceId, dryRun: false, brainDir: opts.brainDir, abortSignal,
+          runId, suppressTerminalReceipt: true,
         });
         const d = (r.details ?? {}) as Record<string, unknown>;
         return {
           extracted: Number(d.atoms_extracted ?? 0),
           skipped: Number(d.duplicates_skipped ?? 0),
+          estimatedSpendUsd: Number(d.estimated_spend_usd ?? 0),
+          modelIds: Array.isArray(d.model_ids) ? d.model_ids.filter((id): id is string => typeof id === 'string') : undefined,
+          modelIdentityComplete: d.model_identity_complete !== false,
+          terminalReason: typeof d.reason === 'string' ? d.reason : undefined,
         };
       },
       countRemaining: () => countExtractAtomsBacklog(engine, extractionSourceId),
       now: Date.now,
       onBatch: opts.onBatch,
+      finalize: async (facts) => {
+        let rollupWriteError: string | undefined;
+        try {
+          await upsertExtractRollup(engine, {
+            kind: 'atoms', source_id: extractionSourceId, cost_delta: facts.estimatedSpendUsd,
+            round_completed_delta: facts.status === 'ok' ? 1 : 0,
+            halt_delta: facts.status === 'warn' ? 1 : 0,
+          });
+        } catch (error) {
+          rollupWriteError = error instanceof Error ? error.message : String(error);
+          console.error(`[extract_atoms_drain] rollup finalization failed: ${rollupWriteError}`);
+          facts.status = 'warn';
+        }
+
+        try {
+          await writeReceipt(engine, {
+            kind: 'atoms', source_id: extractionSourceId, run_id: runId, round: 'single',
+            extracted_at: new Date().toISOString(), total_rows: facts.extracted,
+            cost_usd: facts.estimatedSpendUsd,
+            ...(facts.modelIds && { model_ids: facts.modelIds }),
+            ...(facts.modelIds?.length === 1 && { model_id: facts.modelIds[0] }),
+            terminal_status: facts.status, terminal_reason: facts.terminalReason,
+            summary: `Drain ${facts.terminalReason}: committed ${facts.extracted} atoms. Estimated spend: $${facts.estimatedSpendUsd.toFixed(4)}.`,
+          });
+          return rollupWriteError === undefined ? undefined : { rollupWriteError };
+        } catch (error) {
+          const receiptWriteError = error instanceof Error ? error.message : String(error);
+          console.error(`[extract_atoms_drain] receipt finalization failed: ${receiptWriteError}`);
+          return { receiptWriteError, ...(rollupWriteError === undefined ? {} : { rollupWriteError }) };
+        }
+      },
     },
-    { windowMs: opts.windowSeconds * 1000, maxBatches: opts.maxBatches },
+    { windowMs: opts.windowSeconds * 1000, maxBatches: opts.maxBatches, abortSignal: opts.abortSignal },
   );
 }

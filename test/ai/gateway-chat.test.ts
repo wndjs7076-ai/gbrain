@@ -312,6 +312,50 @@ describe('codex gateway transport', () => {
       resetGateway();
     }
   });
+  test('forwards a caller abort through the composed compat transport signal', async () => {
+    const codex = getRecipe('codex')!;
+    const controller = new AbortController();
+    let observedSignal: AbortSignal | undefined;
+    let notifyFetch!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => { notifyFetch = resolve; });
+    const fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      observedSignal = request.signal;
+      notifyFetch();
+      return new Promise<Response>((_resolve, reject) => {
+        request.signal.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted.', 'AbortError'));
+        }, { once: true });
+      });
+    };
+    RECIPES.set('codex', {
+      ...codex,
+      resolveOpenAICompatConfig: () => ({
+        baseURL: 'https://codex.test/v1',
+        fetch: fetch as typeof globalThis.fetch,
+      }),
+    });
+    try {
+      configureGateway({
+        chat_model: 'codex:gpt-5.6-sol',
+        env: { CODEX_SHIM_API_KEY: 'hostile-codex-key' },
+      });
+      const pending = chat({
+        messages: [{ role: 'user', content: 'hello' }],
+        abortSignal: controller.signal,
+      });
+      await fetchStarted;
+      expect(observedSignal).toBeDefined();
+      expect(observedSignal).not.toBe(controller.signal);
+      expect(observedSignal!.aborted).toBe(false);
+      controller.abort();
+      await expect(pending).rejects.toThrow();
+      expect(observedSignal!.aborted).toBe(true);
+    } finally {
+      RECIPES.set('codex', codex);
+      resetGateway();
+    }
+  });
   test('does not admit configured models beyond the immutable Codex catalog', async () => {
     configureGateway({
       chat_model: 'codex:gpt-5.5',
